@@ -1,0 +1,8 @@
+# Never commit report data or credentials
+*.xlsx
+*.xls
+*.docx
+*.doc
+.clasp.json
+.clasprc.json
+node_modules/
