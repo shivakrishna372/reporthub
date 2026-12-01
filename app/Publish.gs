@@ -270,7 +270,7 @@ var Publish = (function () {
     var cat = categoryByKey_(args.category);
     if (cat.key === 'daily' || cat.key === 'weekly') throw userError_('Use the daily or weekly publish screen.');
     assertMine(emp, args.fileId, cat.key);
-    var title = cleanName_(args.title);
+    var title = plainText_(args.title, 150);
     if (!title) throw userError_('Enter a title.');
     var date = normDate_(args.date);
     return Db.withLock(function () {
@@ -284,7 +284,7 @@ var Publish = (function () {
       ver.previous.forEach(function (p) { Db.update('Publications', 'id', p.id, { status: 'superseded' }); });
       Db.insert('Publications', {
         id: newId_(), employeeId: emp.id, category: cat.key, reportDate: date, title: title,
-        reference: cleanName_(args.reference), version: ver.version, sourceFileId: fp.id, sourceName: fp.name,
+        reference: plainText_(args.reference, 100), version: ver.version, sourceFileId: fp.id, sourceName: fp.name,
         sourceModified: fp.modified, sourceSize: fp.size, fileId: copy.getId(), fileName: name,
         publishedBy: user.username, publishedAt: nowIso_(), status: 'live'
       });

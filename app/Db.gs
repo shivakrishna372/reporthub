@@ -172,3 +172,8 @@ function hhmmToMinutes_(s) {
 function cleanName_(s) {
   return String(s || '').replace(/[\\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
+
+/** Free text kept as typed (slashes allowed), without line breaks or control characters. */
+function plainText_(s, max) {
+  return String(s || '').replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max || 200);
+}
