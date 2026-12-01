@@ -7,6 +7,7 @@ function doGet(e) {
   var p = (e && e.parameter) || {};
   var t = HtmlService.createTemplateFromFile('Index');
   t.page = ['staff', 'reset'].indexOf(p.page) >= 0 ? p.page : 'portal';
+  t.baseUrl = ScriptApp.getService().getUrl();
   t.resetToken = p.page === 'reset' ? String(p.t || '').replace(/[^a-zA-Z0-9]/g, '') : '';
   var title = 'ReportHub';
   try { title = Settings.get('portal_title') || title; } catch (err) { /* not set up yet */ }

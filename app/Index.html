@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <?!= include('Styles'); ?>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">RH</span>
+      <div>
+        <div class="brand-name">ReportHub</div>
+        <div class="brand-sub" id="portalTitle">Team reports</div>
+      </div>
+    </div>
+    <nav class="topnav" id="topnav"></nav>
+  </header>
+  <main id="app" class="container" aria-live="polite">
+    <div class="card center muted">Loading…</div>
+  </main>
+  <footer class="footer" id="footer"></footer>
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script>
+    var RH_PAGE = <?= page ?>;
+    var RH_RESET = <?= resetToken ?>;
+    var RH_BASE = <?= baseUrl ?>;
+  </script>
+  <?!= include('App'); ?>
+</body>
+</html>

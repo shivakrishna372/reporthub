@@ -10,10 +10,12 @@ var Admin = (function () {
     var wk = Portal.week(ctx.today);
     var emps = Employees.list(true);
     var pubs = Db.all('Publications');
+    var labels = {};
+    categoryList_().forEach(function (c) { labels[c.key] = c.label; });
     var recent = pubs.slice().sort(function (a, b) { return b.publishedAt.localeCompare(a.publishedAt); }).slice(0, 10)
       .map(function (p) {
         var e = Db.get('Employees', 'id', p.employeeId) || {};
-        return { code: e.code, name: e.name, category: p.category, date: p.reportDate || p.periodStart, title: p.title,
+        return { code: e.code, name: e.name, category: labels[p.category] || p.category, date: p.reportDate || p.periodStart, title: p.title,
                  version: p.version, status: p.status, at: fmtDateTime_(new Date(p.publishedAt)), by: p.publishedBy };
       });
     var count = function (rows, code) { return rows.filter(function (r) { return r.status.code === code; }).length; };
@@ -158,6 +160,8 @@ var Admin = (function () {
 
   function publications(f) {
     f = f || {};
+    var labels = {};
+    categoryList_().forEach(function (c) { labels[c.key] = c.label; });
     var emps = {};
     Employees.list(true).forEach(function (e) { emps[e.id] = e; });
     return Db.all('Publications').filter(function (p) {
@@ -165,7 +169,7 @@ var Admin = (function () {
              (!f.status || p.status === f.status);
     }).map(function (p) {
       var e = emps[p.employeeId] || {};
-      return { id: p.id, code: e.code, name: e.name, category: p.category, date: p.reportDate || p.periodStart,
+      return { id: p.id, code: e.code, name: e.name, category: labels[p.category] || p.category, date: p.reportDate || p.periodStart,
                title: p.title, version: p.version, status: p.status, sheetName: p.sheetName, note: p.note,
                publishedAt: fmtDateTime_(new Date(p.publishedAt)), publishedBy: p.publishedBy,
                withdrawReason: p.withdrawReason, sortAt: p.publishedAt };

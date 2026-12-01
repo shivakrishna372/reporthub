@@ -26,7 +26,7 @@ var CATEGORIES = [
 
 /** Default settings written at setup. The admin can change them in the Admin panel. */
 var DEFAULT_SETTINGS = {
-  portal_title: 'ReportHub – Team Reports',
+  portal_title: 'Team Reports',
   admin_email: 'gandeshivakrishna@gmail.com',
   police_access: 'off',               // off | open | password | logins
   police_password_hash: '',

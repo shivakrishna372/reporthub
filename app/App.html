@@ -1,0 +1,940 @@
+<script>
+(function () {
+  'use strict';
+
+  // ================================================================ basics
+  var app = document.getElementById('app');
+  var nav = document.getElementById('topnav');
+  var footer = document.getElementById('footer');
+  var state = { page: RH_PAGE, staff: null, portal: null, view: '', data: {} };
+
+  function esc(s) {
+    return String(s === undefined || s === null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $all(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+  function val(id) { var e = document.getElementById(id); return e ? (e.type === 'checkbox' ? e.checked : e.value) : ''; }
+
+  var store = {
+    get: function (k) { try { return window.sessionStorage.getItem(k); } catch (e) { return store.mem[k] || null; } },
+    set: function (k, v) { try { window.sessionStorage.setItem(k, v); } catch (e) { store.mem[k] = v; } },
+    del: function (k) { try { window.sessionStorage.removeItem(k); } catch (e) { delete store.mem[k]; } },
+    mem: {}
+  };
+
+  function toast(msg) {
+    var t = document.getElementById('toast');
+    t.textContent = msg; t.hidden = false;
+    clearTimeout(toast.timer);
+    toast.timer = setTimeout(function () { t.hidden = true; }, 4000);
+  }
+
+  function isoToDmy(iso) { if (!iso) return ''; var p = iso.split('-'); return p[2] + '-' + p[1] + '-' + p[0]; }
+  function dmyToIso(d) { if (!d) return ''; var p = d.split('-'); return p[2] + '-' + p[1] + '-' + p[0]; }
+  function addDaysDmy(d, n) {
+    var p = d.split('-').map(Number);
+    var t = new Date(Date.UTC(p[2], p[1] - 1, p[0]) + n * 86400000);
+    return ('0' + t.getUTCDate()).slice(-2) + '-' + ('0' + (t.getUTCMonth() + 1)).slice(-2) + '-' + t.getUTCFullYear();
+  }
+  function mondayOf(d) {
+    var p = d.split('-').map(Number);
+    var wd = new Date(Date.UTC(p[2], p[1] - 1, p[0])).getUTCDay();
+    return addDaysDmy(d, wd === 0 ? -6 : 1 - wd);
+  }
+
+  /** Calls the server. Resolves with data; shows user errors; handles expired sessions. */
+  function call(action, args, tokenKind) {
+    var token = tokenKind === 'police' ? store.get('rh_police') : store.get('rh_staff');
+    return new Promise(function (resolve, reject) {
+      google.script.run
+        .withSuccessHandler(function (res) {
+          if (res && res.ok) return resolve(res.data);
+          var code = res ? res.code : 'SERVER';
+          if (code === 'SESSION_EXPIRED' && tokenKind !== 'police') {
+            store.del('rh_staff'); state.staff = null;
+            toast('Your session ended. Please sign in again.');
+            renderStaffLogin();
+          } else if (code === 'PORTAL_CLOSED') {
+            renderPortalClosed(state.portal && state.portal.title);
+          } else if (code === 'POLICE_LOGIN_REQUIRED') {
+            store.del('rh_police'); startPortal();
+          }
+          var err = new Error(res ? res.error : 'No response from server.');
+          err.code = code;
+          reject(err);
+        })
+        .withFailureHandler(function (e) { reject(new Error('Could not reach ReportHub: ' + (e && e.message ? e.message : e))); })
+        .api(action, token, args || {});
+    });
+  }
+
+  function showError(where, e) {
+    var box = typeof where === 'string' ? document.getElementById(where) : where;
+    if (box) box.innerHTML = '<div class="notice bad">' + esc(e.message || e) + '</div>';
+    else toast(e.message || e);
+  }
+
+  function busy(btn, on, label) {
+    if (!btn) return;
+    if (on) { btn.dataset.label = btn.textContent; btn.textContent = label || 'Working…'; btn.disabled = true; }
+    else { btn.textContent = btn.dataset.label || btn.textContent; btn.disabled = false; }
+  }
+
+  function chip(code, label) { return '<span class="chip ' + esc(code) + '">' + esc(label || code) + '</span>'; }
+
+  function saveBase64(name, mime, b64) {
+    var bin = atob(b64), bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    saveBytes(name, mime, bytes);
+  }
+  function saveBytes(name, mime, bytes) {
+    var blob = new Blob([bytes], { type: mime || 'application/octet-stream' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url; a.download = name; document.body.appendChild(a); a.click();
+    setTimeout(function () { URL.revokeObjectURL(url); a.remove(); }, 2000);
+  }
+  function b64ToBytes(b64) {
+    var bin = atob(b64), bytes = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+
+  // ================================================================ ZIP (stored, no compression; Office files are already compressed)
+  var CRC_TABLE = (function () {
+    var t = new Uint32Array(256);
+    for (var n = 0; n < 256; n++) { var c = n; for (var k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; }
+    return t;
+  })();
+  function crc32(b) { var c = 0xFFFFFFFF; for (var i = 0; i < b.length; i++) c = CRC_TABLE[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
+  function utf8(s) { return new TextEncoder().encode(s); }
+  function makeZip(entries) {
+    var now = new Date();
+    var dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1);
+    var dosDate = ((now.getFullYear() - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate();
+    var chunks = [], central = [], offset = 0;
+    function u16(v) { return [v & 255, (v >>> 8) & 255]; }
+    function u32(v) { return [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255]; }
+    entries.forEach(function (e) {
+      var name = utf8(e.name), data = e.data, crc = crc32(data);
+      var local = [].concat([0x50, 0x4B, 0x03, 0x04], u16(20), u16(0x0800), u16(0), u16(dosTime), u16(dosDate),
+        u32(crc), u32(data.length), u32(data.length), u16(name.length), u16(0));
+      chunks.push(new Uint8Array(local), name, data);
+      central.push(new Uint8Array([].concat([0x50, 0x4B, 0x01, 0x02], u16(20), u16(20), u16(0x0800), u16(0), u16(dosTime), u16(dosDate),
+        u32(crc), u32(data.length), u32(data.length), u16(name.length), u16(0), u16(0), u16(0), u16(0), u32(0), u32(offset))), name);
+      offset += local.length + name.length + data.length;
+    });
+    var cdSize = central.reduce(function (s, c) { return s + c.length; }, 0);
+    var end = new Uint8Array([].concat([0x50, 0x4B, 0x05, 0x06], u16(0), u16(0), u16(entries.length), u16(entries.length),
+      u32(cdSize), u32(offset), u16(0)));
+    var all = chunks.concat(central, [end]);
+    var total = all.reduce(function (s, c) { return s + c.length; }, 0);
+    var out = new Uint8Array(total), pos = 0;
+    all.forEach(function (c) { out.set(c, pos); pos += c.length; });
+    return out;
+  }
+  window.RH_makeZip = makeZip;  // exposed for testing
+
+  /**
+   * Downloads several files one by one and saves them as one ZIP with MANIFEST.txt.
+   * items: [{what: {pubId}|{workbookOf}, label}], missing: [labels], title, zipName
+   */
+  function bulkZip(items, missing, title, zipName, progressEl) {
+    var entries = [], lines = [], failed = [];
+    lines.push('ReportHub download – ' + title);
+    lines.push('Prepared: ' + new Date().toLocaleString('en-IN', { timeZone: 'Asia/Kolkata' }) + ' IST');
+    lines.push('');
+    var i = 0;
+    function next() {
+      if (i >= items.length) return finish();
+      var it = items[i++];
+      if (progressEl) progressEl.textContent = 'Preparing ' + i + ' of ' + items.length + '…';
+      return call('portal.download', it.what, 'police').then(function (f) {
+        var bytes = b64ToBytes(f.data);
+        var name = f.name, n = 2;
+        while (entries.some(function (e) { return e.name === name; })) name = f.name.replace(/(\.[^.]+)$/, ' (' + (n++) + ')$1');
+        entries.push({ name: name, data: bytes });
+        lines.push('INCLUDED  ' + name + (it.label ? '   [' + it.label + ']' : ''));
+      }, function (e) {
+        failed.push(it.label + ': ' + e.message);
+        lines.push('FAILED    ' + it.label + ' – ' + e.message);
+      }).then(next);
+    }
+    function finish() {
+      lines.push('');
+      if (missing.length) {
+        lines.push('NOT INCLUDED (missing or not published):');
+        missing.forEach(function (m) { lines.push('  - ' + m); });
+      } else lines.push('Nothing is missing from this selection.');
+      lines.push('');
+      lines.push('Files are the original Excel/Word documents (or one date extracted from the daily workbook, formatting preserved).');
+      entries.push({ name: 'MANIFEST.txt', data: utf8(lines.join('\r\n')) });
+      saveBytes(zipName, 'application/zip', makeZip(entries));
+      call('portal.logBulk', { title: title, included: entries.length - 1, missing: missing.length + failed.length,
+        missingNames: missing.concat(failed).join(', ').slice(0, 300) }, 'police').catch(function () {});
+      if (progressEl) progressEl.textContent = 'Done: ' + (entries.length - 1) + ' file(s) in ' + zipName +
+        (missing.length + failed.length ? ' – ' + (missing.length + failed.length) + ' not included (see MANIFEST.txt)' : '');
+    }
+    return next();
+  }
+
+  // ================================================================ router
+  function start() {
+    footer.innerHTML = '';
+    if (state.page === 'reset') return renderReset();
+    if (state.page === 'staff') return startStaff();
+    return startPortal();
+  }
+
+  function setNav(items, active) {
+    nav.innerHTML = items.map(function (it) {
+      return '<button data-nav="' + esc(it.key) + '" class="' + (it.key === active ? 'active' : '') + '">' + esc(it.label) + '</button>';
+    }).join('');
+  }
+
+  nav.addEventListener('click', function (ev) {
+    var b = ev.target.closest('button[data-nav]');
+    if (!b) return;
+    var k = b.getAttribute('data-nav');
+    if (k === 'logout') return logout();
+    if (k === 'portal-tab') return;
+    showStaffView(k);
+  });
+
+  // ================================================================ police portal
+  function startPortal() {
+    nav.innerHTML = '';
+    footer.innerHTML = 'Team members: <a href="' + esc(RH_BASE) + '?page=staff" target="_top">staff sign-in</a>';
+    call('portal.init', {}, 'police').then(function (d) {
+      if (d.title) document.getElementById('portalTitle').textContent = d.title;
+      if (d.closed) return renderPortalClosed(d.title);
+      if (d.loginRequired) return renderPoliceLogin(d.loginRequired);
+      state.portal = d;
+      renderPortal('daily');
+    }).catch(function (e) { if (e.code !== 'PORTAL_CLOSED') showError(app, e); });
+  }
+
+  function renderPortalClosed(title) {
+    nav.innerHTML = '';
+    app.innerHTML = '<div class="card narrow center"><h1>Portal closed</h1><p class="sub">' +
+      'The ' + esc(title || 'ReportHub') + ' portal is currently closed. Please contact the team administrator.</p></div>';
+  }
+
+  function renderPoliceLogin(mode) {
+    var isShared = mode === 'password';
+    app.innerHTML = '<div class="card narrow"><h1>Police access</h1><p class="sub">' +
+      (isShared ? 'Enter the password provided by the team administrator.' : 'Sign in with your Police Viewer account.') + '</p>' +
+      '<div class="stack">' + (isShared ? '' : '<div class="field"><label for="pu">Username</label><input type="text" id="pu" autocomplete="username"></div>') +
+      '<div class="field"><label for="pp">Password</label><input type="password" id="pp" autocomplete="current-password"></div>' +
+      '<button class="btn primary" id="plogin">Open portal</button><div id="perr"></div></div></div>';
+    $('#plogin').onclick = function () {
+      var btn = this; busy(btn, true, 'Checking…');
+      var p = isShared ? call('police.sharedLogin', { password: val('pp') }) : call('auth.login', { username: val('pu'), password: val('pp'), roles: ['police', 'super_admin'] });
+      p.then(function (d) { store.set('rh_police', d.token); startPortal(); })
+        .catch(function (e) { busy(btn, false); showError('perr', e); });
+    };
+  }
+
+  function renderPortal(tab) {
+    state.view = tab;
+    var tabs = [['daily', 'Daily reports'], ['weekly', 'Weekly reports'], ['docs', 'Documents & search']];
+    app.innerHTML = '<div class="tabs" role="tablist">' + tabs.map(function (t) {
+      return '<button role="tab" data-tab="' + t[0] + '" class="' + (t[0] === tab ? 'active' : '') + '">' + t[1] + '</button>';
+    }).join('') + '</div><div id="tabBody"></div>';
+    $all('[data-tab]').forEach(function (b) { b.onclick = function () { renderPortal(b.getAttribute('data-tab')); }; });
+    if (tab === 'daily') portalDaily(state.data.dailyDate || state.portal.today);
+    if (tab === 'weekly') portalWeekly(state.data.weekDate || state.portal.today);
+    if (tab === 'docs') portalDocs();
+  }
+
+  function employeeOptions(includeAll, selected) {
+    return (includeAll ? '<option value="">All employees</option>' : '') + state.portal.employees.map(function (e) {
+      return '<option value="' + esc(e.id) + '"' + (e.id === selected ? ' selected' : '') + '>' + esc(e.code + ' ' + e.name + (e.active ? '' : ' (former)')) + '</option>';
+    }).join('');
+  }
+
+  function portalDaily(date) {
+    state.data.dailyDate = date;
+    var body = $('#tabBody');
+    body.innerHTML = '<div class="toolbar"><div class="field"><label for="dd">Report date</label><input type="date" id="dd" value="' + dmyToIso(date) + '"></div>' +
+      '<button class="btn" id="dprev">◀ Previous day</button><button class="btn" id="dnext">Next day ▶</button>' +
+      '<button class="btn" id="dtoday">Today</button></div><div id="dgrid"><div class="muted">Loading…</div></div>';
+    $('#dd').onchange = function () { if (this.value) portalDaily(isoToDmy(this.value)); };
+    $('#dprev').onclick = function () { portalDaily(addDaysDmy(date, -1)); };
+    $('#dnext').onclick = function () { portalDaily(addDaysDmy(date, 1)); };
+    $('#dtoday').onclick = function () { portalDaily(state.portal.today); };
+    call('portal.day', { date: date }, 'police').then(function (d) {
+      var head = '<h2>' + esc(d.weekday + ', ' + d.date) + '</h2>';
+      if (d.dayType === 'holiday') head += '<div class="notice info">Holiday – reports are not expected.</div>';
+      if (d.dayType === 'not_required') head += '<div class="notice info">Not a working day – reports are optional.</div>';
+      var rows = d.rows.map(function (r) {
+        var pub = r.pub;
+        return '<tr><td><input type="checkbox" class="dsel" data-emp="' + esc(r.employeeId) + '" data-pub="' + esc(pub ? pub.id : '') +
+          '" data-label="' + esc(r.code + ' ' + r.name) + '" aria-label="Select ' + esc(r.name) + '"' + (pub ? ' checked' : '') + '></td>' +
+          '<td><strong>' + esc(r.code) + '</strong> ' + esc(r.name) + (r.active ? '' : ' <span class="muted small">(former)</span>') + '</td>' +
+          '<td>' + chip(r.status.code, r.status.label) + '</td>' +
+          '<td class="small hide-sm">' + (pub ? 'v' + esc(pub.version) + ' · ' + esc(pub.publishedAt) + (pub.note ? '<div class="muted">' + esc(pub.note) + '</div>' : '') : '<span class="muted">—</span>') + '</td>' +
+          '<td class="actions">' + (pub ? '<button class="btn small" data-dl="' + esc(pub.id) + '">This date (.xlsx)</button> ' : '') +
+          (r.hasWorkbook ? '<button class="btn small" data-wb="' + esc(r.employeeId) + '">Complete workbook</button>' : '') + '</td></tr>';
+      }).join('');
+      $('#dgrid').innerHTML = head + '<div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="dall" aria-label="Select all"></th>' +
+        '<th>Employee</th><th>Status</th><th class="hide-sm">Published</th><th></th></tr></thead><tbody>' + (rows || '<tr><td colspan="5" class="muted">No employees.</td></tr>') +
+        '</tbody></table></div><div class="summary-bar"><div id="dsum"></div><div class="row">' +
+        '<button class="btn primary" id="dzip">Download selected – this date (ZIP)</button>' +
+        '<button class="btn" id="dzipwb">Download selected – complete workbooks (ZIP)</button></div></div><div class="progress" id="dprog"></div>';
+      function summary() {
+        var sel = $all('.dsel:checked');
+        var withPub = sel.filter(function (c) { return c.dataset.pub; });
+        var missing = sel.filter(function (c) { return !c.dataset.pub; }).map(function (c) { return c.dataset.label; });
+        var notSelectedMissing = d.rows.filter(function (r) { return !r.pub && ['missing', 'pending', 'not_submitted'].indexOf(r.status.code) >= 0; }).map(function (r) { return r.code + ' ' + r.name; });
+        $('#dsum').innerHTML = '<strong>' + withPub.length + ' report(s)</strong> will be included.' +
+          (missing.length ? ' <span class="chip missing">Not published: ' + esc(missing.join(', ')) + '</span>' : '') +
+          (notSelectedMissing.length ? '<div class="small muted">No report for this date: ' + esc(notSelectedMissing.join(', ')) + '</div>' : '');
+      }
+      $all('.dsel').forEach(function (c) { c.onchange = summary; });
+      $('#dall').onchange = function () { var on = this.checked; $all('.dsel').forEach(function (c) { c.checked = on; }); summary(); };
+      summary();
+      $all('[data-dl]').forEach(function (b) { b.onclick = function () { single(b, { pubId: b.getAttribute('data-dl') }); }; });
+      $all('[data-wb]').forEach(function (b) { b.onclick = function () { single(b, { workbookOf: b.getAttribute('data-wb') }); }; });
+      $('#dzip').onclick = function () {
+        var sel = $all('.dsel:checked');
+        if (!sel.length) return toast('Select at least one employee.');
+        var items = sel.filter(function (c) { return c.dataset.pub; }).map(function (c) { return { what: { pubId: c.dataset.pub }, label: c.dataset.label }; });
+        var missing = sel.filter(function (c) { return !c.dataset.pub; }).map(function (c) { return c.dataset.label + ' – no published report for ' + d.date; });
+        bulkZip(items, missing, 'Daily reports ' + d.date, 'Daily_Reports_' + d.date + '.zip', $('#dprog'));
+      };
+      $('#dzipwb').onclick = function () {
+        var sel = $all('.dsel:checked');
+        if (!sel.length) return toast('Select at least one employee.');
+        var emps = {}; state.portal.employees.forEach(function (e) { emps[e.id] = e; });
+        var items = [], missing = [];
+        sel.forEach(function (c) {
+          var e = emps[c.dataset.emp];
+          if (e && e.hasWorkbook) items.push({ what: { workbookOf: e.id }, label: c.dataset.label });
+          else missing.push(c.dataset.label + ' – no complete workbook published yet');
+        });
+        bulkZip(items, missing, 'Complete daily workbooks', 'Daily_Workbooks_' + state.portal.today + '.zip', $('#dprog'));
+      };
+    }).catch(function (e) { if (e.code !== 'PORTAL_CLOSED') showError('dgrid', e); });
+  }
+
+  function single(btn, what) {
+    busy(btn, true, 'Downloading…');
+    call('portal.download', what, 'police').then(function (f) {
+      busy(btn, false); saveBase64(f.name, f.mime, f.data);
+    }).catch(function (e) { busy(btn, false); toast(e.message); });
+  }
+
+  function portalWeekly(anyDate) {
+    var monday = mondayOf(anyDate);
+    state.data.weekDate = monday;
+    var body = $('#tabBody');
+    body.innerHTML = '<div class="toolbar"><div class="field"><label for="wd">Any date in the week</label><input type="date" id="wd" value="' + dmyToIso(monday) + '"></div>' +
+      '<button class="btn" id="wprev">◀ Previous week</button><button class="btn" id="wnext">Next week ▶</button></div><div id="wgrid"><div class="muted">Loading…</div></div>';
+    $('#wd').onchange = function () { if (this.value) portalWeekly(isoToDmy(this.value)); };
+    $('#wprev').onclick = function () { portalWeekly(addDaysDmy(monday, -7)); };
+    $('#wnext').onclick = function () { portalWeekly(addDaysDmy(monday, 7)); };
+    call('portal.week', { date: monday }, 'police').then(function (d) {
+      var rows = d.rows.map(function (r) {
+        var pub = r.pub;
+        return '<tr><td><input type="checkbox" class="wsel" data-pub="' + esc(pub ? pub.id : '') + '" data-label="' + esc(r.code + ' ' + r.name) + '"' + (pub ? ' checked' : '') + '></td>' +
+          '<td><strong>' + esc(r.code) + '</strong> ' + esc(r.name) + (r.active ? '' : ' <span class="muted small">(former)</span>') + '</td>' +
+          '<td>' + chip(r.status.code, r.status.label) + '</td>' +
+          '<td class="small hide-sm">' + (pub ? 'v' + esc(pub.version) + ' · ' + esc(pub.publishedAt) : '<span class="muted">—</span>') + '</td>' +
+          '<td class="actions">' + (pub ? '<button class="btn small" data-dl="' + esc(pub.id) + '">Download workbook</button>' : '') + '</td></tr>';
+      }).join('');
+      $('#wgrid').innerHTML = '<h2>Week ' + esc(d.monday) + ' to ' + esc(d.saturday) + '</h2><p class="sub">Due by ' + esc(d.due) + '.</p>' +
+        '<div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="wall" aria-label="Select all"></th><th>Employee</th><th>Status</th><th class="hide-sm">Published</th><th></th></tr></thead><tbody>' +
+        rows + '</tbody></table></div><div class="summary-bar"><div id="wsum"></div><button class="btn primary" id="wzip">Download selected (ZIP)</button></div><div class="progress" id="wprog"></div>';
+      function summary() {
+        var sel = $all('.wsel:checked');
+        var miss = sel.filter(function (c) { return !c.dataset.pub; }).map(function (c) { return c.dataset.label; });
+        $('#wsum').innerHTML = '<strong>' + (sel.length - miss.length) + ' report(s)</strong> will be included.' +
+          (miss.length ? ' <span class="chip missing">Not submitted: ' + esc(miss.join(', ')) + '</span>' : '');
+      }
+      $all('.wsel').forEach(function (c) { c.onchange = summary; });
+      $('#wall').onchange = function () { var on = this.checked; $all('.wsel').forEach(function (c) { c.checked = on; }); summary(); };
+      summary();
+      $all('[data-dl]').forEach(function (b) { b.onclick = function () { single(b, { pubId: b.getAttribute('data-dl') }); }; });
+      $('#wzip').onclick = function () {
+        var sel = $all('.wsel:checked');
+        if (!sel.length) return toast('Select at least one employee.');
+        bulkZip(sel.filter(function (c) { return c.dataset.pub; }).map(function (c) { return { what: { pubId: c.dataset.pub }, label: c.dataset.label }; }),
+          sel.filter(function (c) { return !c.dataset.pub; }).map(function (c) { return c.dataset.label + ' – weekly report not submitted'; }),
+          'Weekly reports ' + d.monday + ' to ' + d.saturday, 'Weekly_Reports_' + d.monday + '_to_' + d.saturday + '.zip', $('#wprog'));
+      };
+    }).catch(function (e) { if (e.code !== 'PORTAL_CLOSED') showError('wgrid', e); });
+  }
+
+  function portalDocs() {
+    var f = state.data.docFilter || { category: 'word' };
+    var cats = '<option value="">All categories</option>' + state.portal.categories.map(function (c) {
+      return '<option value="' + esc(c.key) + '"' + (c.key === f.category ? ' selected' : '') + '>' + esc(c.label) + '</option>';
+    }).join('');
+    $('#tabBody').innerHTML = '<div class="toolbar">' +
+      '<div class="field"><label for="fc">Category</label><select id="fc">' + cats + '</select></div>' +
+      '<div class="field"><label for="fe">Employee</label><select id="fe">' + employeeOptions(true, f.employeeId) + '</select></div>' +
+      '<div class="field"><label for="ff">From</label><input type="date" id="ff" value="' + dmyToIso(f.from || '') + '"></div>' +
+      '<div class="field"><label for="ft">To</label><input type="date" id="ft" value="' + dmyToIso(f.to || '') + '"></div>' +
+      '<div class="field"><label for="fq">Search</label><input type="text" id="fq" placeholder="Title, reference, name" value="' + esc(f.q || '') + '"></div>' +
+      '<button class="btn primary" id="fgo">Search</button></div><div id="flist"></div>';
+    $('#fgo').onclick = runDocs;
+    $('#fq').onkeydown = function (e) { if (e.key === 'Enter') runDocs(); };
+    runDocs();
+  }
+
+  function runDocs() {
+    var f = { category: val('fc'), employeeId: val('fe'), from: isoToDmy(val('ff')), to: isoToDmy(val('ft')), q: val('fq') };
+    state.data.docFilter = f;
+    $('#flist').innerHTML = '<div class="muted">Searching…</div>';
+    call('portal.list', f, 'police').then(function (rows) {
+      if (!rows.length) { $('#flist').innerHTML = '<div class="card muted center">No published documents match.</div>'; return; }
+      $('#flist').innerHTML = '<div class="table-wrap"><table><thead><tr><th><input type="checkbox" id="lall" aria-label="Select all"></th><th>Date</th><th>Category</th><th>Employee</th><th>Title / reference</th><th class="hide-sm">Version</th><th></th></tr></thead><tbody>' +
+        rows.map(function (r) {
+          var when = r.category === 'weekly' ? r.periodStart + ' to ' + r.periodEnd : r.date;
+          var title = r.category === 'daily' ? 'Daily report' + (r.sheetName ? ' <span class="muted small">(sheet "' + esc(String(r.sheetName).trim()) + '")</span>' : '')
+            : r.category === 'weekly' ? 'Weekly report' : esc(r.title) + (r.reference ? '<div class="small muted">Ref: ' + esc(r.reference) + '</div>' : '');
+          return '<tr><td><input type="checkbox" class="lsel" data-pub="' + esc(r.id) + '" data-label="' + esc(r.code + ' ' + r.categoryLabel + ' ' + when) + '"></td>' +
+            '<td class="nowrap">' + esc(when) + '</td><td>' + esc(r.categoryLabel) + '</td><td>' + esc(r.code + ' ' + r.name) + '</td><td>' + title + '</td>' +
+            '<td class="hide-sm">v' + esc(r.version) + '</td><td class="actions"><button class="btn small" data-dl="' + esc(r.id) + '">Download</button></td></tr>';
+        }).join('') + '</tbody></table></div><div class="summary-bar"><div id="lsum">' + rows.length + ' document(s) found' + (rows.length >= 500 ? ' (first 500 shown – narrow the search)' : '') + '.</div>' +
+        '<button class="btn primary" id="lzip">Download selected (ZIP)</button></div><div class="progress" id="lprog"></div>';
+      $('#lall').onchange = function () { var on = this.checked; $all('.lsel').forEach(function (c) { c.checked = on; }); };
+      $all('[data-dl]').forEach(function (b) { b.onclick = function () { single(b, { pubId: b.getAttribute('data-dl') }); }; });
+      $('#lzip').onclick = function () {
+        var sel = $all('.lsel:checked');
+        if (!sel.length) return toast('Select at least one document.');
+        bulkZip(sel.map(function (c) { return { what: { pubId: c.dataset.pub }, label: c.dataset.label }; }), [],
+          'Selected documents', 'ReportHub_Documents_' + state.portal.today + '.zip', $('#lprog'));
+      };
+    }).catch(function (e) { if (e.code !== 'PORTAL_CLOSED') showError('flist', e); });
+  }
+
+  // ================================================================ staff: sign-in, password
+  function startStaff() {
+    footer.innerHTML = '<a href="' + esc(RH_BASE) + '" target="_top">Police portal</a>';
+    if (!store.get('rh_staff')) return renderStaffLogin();
+    call('auth.me', {}).then(function (u) { state.staff = u; afterLogin(); }).catch(function () {});
+  }
+
+  function renderStaffLogin() {
+    nav.innerHTML = '';
+    app.innerHTML = '<div class="card narrow"><h1>Staff sign-in</h1><p class="sub">Use your ReportHub username and password (not the Gmail password).</p>' +
+      '<div class="stack"><div class="field"><label for="su">Username</label><input type="text" id="su" autocomplete="username"></div>' +
+      '<div class="field"><label for="sp">Password</label><input type="password" id="sp" autocomplete="current-password"></div>' +
+      '<button class="btn primary" id="slogin">Sign in</button><div id="serr"></div>' +
+      '<button class="link small" id="sforgot">Admin: forgot password?</button></div></div>';
+    var go = function () {
+      var btn = $('#slogin'); busy(btn, true, 'Signing in…');
+      call('auth.login', { username: val('su'), password: val('sp'), roles: ['super_admin', 'employee'] }).then(function (d) {
+        store.set('rh_staff', d.token); state.staff = d.user; afterLogin();
+      }).catch(function (e) { busy(btn, false); showError('serr', e); });
+    };
+    $('#slogin').onclick = go;
+    $('#sp').onkeydown = function (e) { if (e.key === 'Enter') go(); };
+    $('#sforgot').onclick = function () {
+      var u = val('su');
+      if (!u) return showError('serr', 'Type the admin username first, then click this link.');
+      call('auth.requestReset', { username: u }).then(function () {
+        $('#serr').innerHTML = '<div class="notice info">If that is a Super Admin account, a reset link has been emailed to the admin Gmail. It works for 30 minutes.</div>';
+      }).catch(function (e) { showError('serr', e); });
+    };
+  }
+
+  function renderChangePassword(forced) {
+    app.innerHTML = '<div class="card narrow"><h1>' + (forced ? 'Set your own password' : 'Change password') + '</h1>' +
+      (forced ? '<p class="sub">You signed in with a temporary password. Choose your own before continuing.</p>' : '') +
+      '<div class="stack"><div class="field"><label for="po">Current password</label><input type="password" id="po" autocomplete="current-password"></div>' +
+      '<div class="field"><label for="pn">New password (8+ characters, letters and numbers)</label><input type="password" id="pn" autocomplete="new-password"></div>' +
+      '<div class="field"><label for="pn2">Repeat new password</label><input type="password" id="pn2" autocomplete="new-password"></div>' +
+      '<button class="btn primary" id="pgo">Save password</button><div id="pmsg"></div></div></div>';
+    $('#pgo').onclick = function () {
+      if (val('pn') !== val('pn2')) return showError('pmsg', 'The two new passwords do not match.');
+      var btn = this; busy(btn, true, 'Saving…');
+      call('auth.changePassword', { oldPassword: val('po'), newPassword: val('pn') }).then(function () {
+        state.staff.mustChange = false; toast('Password saved.'); afterLogin();
+      }).catch(function (e) { busy(btn, false); showError('pmsg', e); });
+    };
+  }
+
+  function renderReset() {
+    nav.innerHTML = '';
+    app.innerHTML = '<div class="card narrow"><h1>Set a new admin password</h1><div class="stack">' +
+      '<div class="field"><label for="rn">New password</label><input type="password" id="rn" autocomplete="new-password"></div>' +
+      '<div class="field"><label for="rn2">Repeat new password</label><input type="password" id="rn2" autocomplete="new-password"></div>' +
+      '<button class="btn primary" id="rgo">Save</button><div id="rmsg"></div></div></div>';
+    $('#rgo').onclick = function () {
+      if (val('rn') !== val('rn2')) return showError('rmsg', 'The two passwords do not match.');
+      call('auth.completeReset', { token: RH_RESET, password: val('rn') }).then(function () {
+        app.innerHTML = '<div class="card narrow center"><h1>Password saved</h1><p><a href="' + esc(RH_BASE) + '?page=staff" target="_top">Go to staff sign-in</a></p></div>';
+      }).catch(function (e) { showError('rmsg', e); });
+    };
+  }
+
+  function logout() {
+    call('auth.logout', {}).catch(function () {}).then(function () {
+      store.del('rh_staff'); state.staff = null; renderStaffLogin();
+    });
+  }
+
+  function afterLogin() {
+    var u = state.staff;
+    if (u.mustChange) { nav.innerHTML = ''; return renderChangePassword(true); }
+    var items = [];
+    if (u.employeeId) items.push({ key: 'my', label: 'My reports' });
+    if (u.role === 'super_admin') {
+      items.push({ key: 'dash', label: 'Dashboard' }, { key: 'emps', label: 'Employees' }, { key: 'pubs', label: 'Publications' },
+        { key: 'access', label: 'Police access' }, { key: 'settings', label: 'Settings & calendar' }, { key: 'users', label: 'Users' },
+        { key: 'audit', label: 'Activity log' });
+    }
+    items.push({ key: 'password', label: 'Password' }, { key: 'logout', label: 'Sign out' });
+    state.navItems = items;
+    showStaffView(u.employeeId ? 'my' : 'dash');
+  }
+
+  function showStaffView(k) {
+    setNav(state.navItems, k);
+    state.view = k;
+    var views = { my: viewMy, dash: viewDash, emps: viewEmployees, pubs: viewPubs, access: viewAccess, settings: viewSettings,
+                  users: viewUsers, audit: viewAudit, password: function () { renderChangePassword(false); },
+                  pubDaily: viewPublishDaily, pubWeekly: viewPublishWeekly, pubDoc: viewPublishDoc };
+    (views[k] || viewMy)();
+  }
+
+  // ================================================================ employee
+  function viewMy() {
+    app.innerHTML = '<div class="muted">Loading…</div>';
+    call('emp.dashboard', {}).then(function (d) {
+      state.data.my = d;
+      var todayRow = d.days[d.days.length - 1];
+      app.innerHTML = '<h1>' + esc(d.employee.code + ' ' + d.employee.name) + '</h1><p class="sub">' + esc(d.employee.designation) +
+        ' · Your folder: <code>' + esc(d.employee.folderPath) + '</code></p>' +
+        '<div class="tiles"><div class="tile"><div class="lbl">Today (' + esc(d.today) + ')</div><div>' + (todayRow ? chip(todayRow.status.code, todayRow.status.label) : '—') +
+        '</div><div class="small muted">Cut-off ' + esc(d.cutoff) + '</div></div>' +
+        '<div class="tile"><div class="lbl">This week</div><div>' + (d.week ? chip(d.week.status.code, d.week.status.label) : '—') + '</div></div>' +
+        '<div class="tile"><div class="lbl">Daily workbook in Drive</div><div class="small">' + (d.workbook ? esc(d.workbook.name) + '<br>saved ' + esc(d.workbook.savedAt) : 'Not registered yet – it is set on your first publish.') + '</div></div></div>' +
+        '<div class="card"><h2>Publish</h2><div class="row"><button class="btn primary" data-go="pubDaily">Daily report</button>' +
+        '<button class="btn" data-go="pubWeekly">Weekly report</button><button class="btn" data-go="pubDoc">Word document / letter</button></div>' +
+        '<p class="small muted">Save in Excel or Word (Ctrl+S) and wait for the Drive icon to finish syncing before publishing.</p></div>' +
+        '<div class="card"><h2>This month</h2><div class="days">' + d.days.map(function (x) {
+          return '<span class="day" title="' + esc(x.status.label) + '">' + esc(x.date.slice(0, 5)) + ' ' + chip(x.status.code, x.status.label) + '</span>';
+        }).join('') + '</div></div>' +
+        '<div class="card"><h2>My publications</h2>' + (d.publications.length ? '<div class="table-wrap"><table><thead><tr><th>Category</th><th>Date</th><th>Title / sheet</th><th>Version</th><th>Status</th><th>Published</th></tr></thead><tbody>' +
+        d.publications.map(function (p) {
+          return '<tr><td>' + esc(p.category) + '</td><td class="nowrap">' + esc(p.date) + '</td><td>' + esc(p.title || (p.sheetName ? 'Sheet "' + String(p.sheetName).trim() + '"' : '')) +
+            (p.note ? '<div class="small muted">' + esc(p.note) + '</div>' : '') + '</td><td>v' + esc(p.version) + '</td><td>' + chip(p.status, p.status) + '</td><td class="nowrap small">' + esc(p.at) + '</td></tr>';
+        }).join('') + '</tbody></table></div>' : '<p class="muted">Nothing published yet.</p>') + '</div>';
+      $all('[data-go]').forEach(function (b) { b.onclick = function () { showStaffView(b.getAttribute('data-go')); }; });
+    }).catch(function (e) { showError(app, e); });
+  }
+
+  function fileSelect(id, files, selected) {
+    if (!files.length) return '<div class="notice warn">No files found in this folder yet. Save the file into your folder on the G: drive and wait for sync.</div>';
+    return '<select id="' + id + '">' + files.map(function (f) {
+      return '<option value="' + esc(f.id) + '"' + (f.id === selected ? ' selected' : '') + '>' + esc(f.name + ' — saved ' + f.modifiedText) + '</option>';
+    }).join('') + '</select>';
+  }
+
+  function viewPublishDaily() {
+    app.innerHTML = '<h1>Publish a daily report</h1><p class="sub">Police will see only the date you publish, plus your complete workbook as it is now.</p>' +
+      '<div class="card"><div class="toolbar"><div class="field" style="flex:1"><label>Your daily workbook</label><div id="pfiles" class="muted">Loading…</div></div>' +
+      '<button class="btn primary" id="pcheck" disabled>Check file</button><button class="btn" id="pback">Back</button></div><div id="pbody"></div></div>';
+    $('#pback').onclick = function () { showStaffView('my'); };
+    call('emp.files', { category: 'daily' }).then(function (d) {
+      $('#pfiles').innerHTML = fileSelect('pfile', d.files, d.registeredWorkbookId);
+      $('#pcheck').disabled = !d.files.length;
+    }).catch(function (e) { showError('pfiles', e); });
+    $('#pcheck').onclick = function () {
+      var btn = this; busy(btn, true, 'Checking…');
+      call('emp.inspect', { fileId: val('pfile') }).then(function (d) { busy(btn, false); renderDailyChoice(d, d.today); })
+        .catch(function (e) { busy(btn, false); showError('pbody', e); });
+    };
+  }
+
+  function renderDailyChoice(d, date) {
+    var box = $('#pbody');
+    var matches = d.sheets.filter(function (s) { return s.layout !== 'weekly' && (s.date === date || s.nameDate === date || s.cellDate === date); });
+    var html = '<div class="notice info"><strong>Google Drive last received this file at ' + esc(d.file.modifiedText) + '</strong>' +
+      esc(d.file.name) + ' · ' + Math.round(d.file.size / 1024) + ' KB · ' + d.sheets.length + ' sheets</div>';
+    if (d.conflicts.length) html += '<div class="notice warn"><strong>Drive made a conflicting copy</strong>' + esc(d.conflicts.join(', ')) +
+      ' – open both files and keep the correct one before publishing.</div>';
+    html += '<div class="toolbar"><div class="field"><label for="pdate">Report date</label><input type="date" id="pdate" value="' + dmyToIso(date) + '"></div></div>';
+    if (!matches.length) {
+      html += '<div class="notice warn"><strong>No sheet for ' + esc(date) + ' in the copy Drive has.</strong>Save in Excel (Ctrl+S), wait for the Drive icon to finish syncing, then click "Check file" again. Or pick another date.</div>';
+    } else {
+      html += '<h3>' + (matches.length > 1 ? matches.length + ' sheets match this date – choose the right one' : 'Sheet for this date') + '</h3><div class="stack">' +
+        matches.map(function (s, i) {
+          var pv = s.preview || [];
+          var first = pv[6] ? pv[6].filter(Boolean).slice(0, 4).join(' · ') : '';
+          return '<label class="choice"><input type="radio" name="psheet" value="' + s.index + '"' + (i === matches.length - 1 ? ' checked' : '') + '><div><strong>Sheet "' + esc(s.name.trim()) + '"</strong>' +
+            ' <span class="small muted">(name says ' + esc(s.nameDate || '—') + ', Date cell says ' + esc(s.cellDate || '—') + ')</span>' +
+            (s.issues.length ? '<div class="small" style="color:var(--warn)">' + esc(s.issues.join('; ')) + '</div>' : '') +
+            '<div class="preview">' + esc((pv[1] || []).filter(Boolean).join(' · ')) + (first ? '<br>' + esc(first) : '') + '</div></div></label>';
+        }).join('') + '</div><div id="pmismatch"></div>' +
+        '<label class="row" style="margin-top:12px"><input type="checkbox" id="psaved"> The save time shown (' + esc(d.file.modifiedText) + ') matches my last Ctrl+S</label>' +
+        '<div class="row" style="margin-top:12px"><button class="btn primary" id="pgo">Publish ' + esc(date) + '</button></div>';
+    }
+    html += '<div id="presult"></div>';
+    box.innerHTML = html;
+    $('#pdate').onchange = function () { if (this.value) renderDailyChoice(d, isoToDmy(this.value)); };
+    function mismatchUi() {
+      var r = $('input[name=psheet]:checked');
+      var s = r ? d.sheets[Number(r.value)] : null;
+      var m = $('#pmismatch'); if (!m) return;
+      if (s && s.nameDate && s.cellDate && s.nameDate !== s.cellDate) {
+        m.innerHTML = '<div class="notice warn" style="margin-top:12px"><strong>The sheet name says ' + esc(s.nameDate) + ' but the Date cell says ' + esc(s.cellDate) + '.</strong>' +
+          '<label class="row"><input type="checkbox" id="pmm"> I confirm this sheet is the report for ' + esc(date) + '</label></div>';
+      } else m.innerHTML = '';
+    }
+    $all('input[name=psheet]').forEach(function (r) { r.onchange = mismatchUi; });
+    mismatchUi();
+    var go = $('#pgo');
+    if (go) go.onclick = function () {
+      var r = $('input[name=psheet]:checked');
+      if (!r) return toast('Choose a sheet.');
+      var s = d.sheets[Number(r.value)];
+      busy(go, true, 'Publishing…');
+      call('emp.publishDaily', { fileId: d.file.id, sheetIndex: s.index, sheetName: s.name, reportDate: date,
+        seenModified: d.file.modified, confirmSaved: val('psaved'), mismatchConfirmed: val('pmm') || false })
+        .then(function (res) {
+          box.innerHTML = '<div class="notice ok"><strong>Published Daily Report ' + esc(res.date) + ' (version ' + esc(res.version) + ') at ' + esc(res.publishedAt) + '.</strong>' +
+            'Police can download it now.' + (res.notes.length ? '<div class="small">' + esc(res.notes.join('; ')) + '</div>' : '') + '</div>' +
+            res.warnings.map(function (w) { return '<div class="notice warn">' + esc(w) + '</div>'; }).join('') +
+            '<button class="btn" id="pdone">Back to my reports</button>';
+          $('#pdone').onclick = function () { showStaffView('my'); };
+        }).catch(function (e) { busy(go, false); showError('presult', e); });
+    };
+  }
+
+  function viewPublishWeekly() {
+    var today = (state.data.my && state.data.my.today) || '';
+    var defMonday = today ? mondayOf(today) : '';
+    app.innerHTML = '<h1>Publish a weekly report</h1><p class="sub">The complete workbook (Monday to Saturday) is shared as it is.</p>' +
+      '<div class="card"><div class="stack"><div class="field"><label>Weekly workbook</label><div id="wfiles" class="muted">Loading…</div></div>' +
+      '<div class="field" style="max-width:220px"><label for="wmon">Week starting (Monday)</label><input type="date" id="wmon" value="' + dmyToIso(defMonday) + '"></div>' +
+      '<div id="wfresh"></div><div id="wmm"></div>' +
+      '<div class="row"><button class="btn primary" id="wgo" disabled>Publish</button><button class="btn" id="wback">Back</button></div><div id="wres"></div></div></div>';
+    $('#wback').onclick = function () { showStaffView('my'); };
+    var files = [];
+    call('emp.files', { category: 'weekly' }).then(function (d) {
+      files = d.files;
+      $('#wfiles').innerHTML = fileSelect('wfile', d.files);
+      $('#wgo').disabled = !d.files.length;
+      var upd = function () {
+        var f = files.filter(function (x) { return x.id === val('wfile'); })[0];
+        $('#wfresh').innerHTML = f ? '<label class="row"><input type="checkbox" id="wsaved"> The save time shown (' + esc(f.modifiedText) + ') matches my last Ctrl+S</label>' : '';
+        $('#wmm').innerHTML = '';
+      };
+      if ($('#wfile')) $('#wfile').onchange = upd;
+      upd();
+    }).catch(function (e) { showError('wfiles', e); });
+    $('#wgo').onclick = function () {
+      var btn = this, f = files.filter(function (x) { return x.id === val('wfile'); })[0];
+      busy(btn, true, 'Publishing…');
+      call('emp.publishWeekly', { fileId: f.id, periodStart: isoToDmy(val('wmon')), seenModified: f.modified, confirmSaved: val('wsaved'), mismatchConfirmed: val('wmmc') || false })
+        .then(function (r) {
+          $('#wres').innerHTML = '<div class="notice ok"><strong>Published weekly report ' + esc(r.periodStart) + ' to ' + esc(r.periodEnd) + ' (version ' + esc(r.version) + ').</strong></div>';
+          busy(btn, false); btn.disabled = true;
+        }).catch(function (e) {
+          busy(btn, false);
+          if (e.code === 'MISMATCH') {
+            $('#wmm').innerHTML = '<div class="notice warn"><strong>' + esc(e.message) + '</strong><label class="row"><input type="checkbox" id="wmmc"> I confirm the week I chose is correct</label></div>';
+          } else showError('wres', e);
+        });
+    };
+  }
+
+  function viewPublishDoc() {
+    var cats = ((state.data.my && state.data.my.categories) || []).filter(function (c) { return c.key !== 'daily' && c.key !== 'weekly'; });
+    app.innerHTML = '<h1>Publish a document or letter</h1><div class="card"><div class="stack">' +
+      '<div class="field" style="max-width:300px"><label for="dcat">Category</label><select id="dcat">' + cats.map(function (c) { return '<option value="' + esc(c.key) + '">' + esc(c.label) + '</option>'; }).join('') + '</select></div>' +
+      '<div class="field"><label>File (from your folder for this category)</label><div id="dfiles" class="muted">Loading…</div></div>' +
+      '<div class="grid2"><div class="field"><label for="dtitle">Title</label><input type="text" id="dtitle" maxlength="150"></div>' +
+      '<div class="field"><label for="ddate">Document date</label><input type="date" id="ddate" value="' + dmyToIso((state.data.my && state.data.my.today) || '') + '"></div>' +
+      '<div class="field"><label for="dref">Reference number (optional)</label><input type="text" id="dref" maxlength="100"></div></div>' +
+      '<div id="dfresh"></div><div class="row"><button class="btn primary" id="dgo" disabled>Publish</button><button class="btn" id="dback">Back</button></div><div id="dres"></div></div></div>';
+    $('#dback').onclick = function () { showStaffView('my'); };
+    var files = [];
+    function load() {
+      $('#dfiles').innerHTML = 'Loading…';
+      call('emp.files', { category: val('dcat') }).then(function (d) {
+        files = d.files;
+        $('#dfiles').innerHTML = fileSelect('dfile', d.files);
+        $('#dgo').disabled = !d.files.length;
+        var upd = function () {
+          var f = files.filter(function (x) { return x.id === val('dfile'); })[0];
+          $('#dfresh').innerHTML = f ? '<label class="row"><input type="checkbox" id="dsaved"> The save time shown (' + esc(f.modifiedText) + ') matches my last Ctrl+S</label>' : '';
+          if (f && !val('dtitle')) $('#dtitle').value = f.name.replace(/\.[^.]+$/, '');
+        };
+        if ($('#dfile')) $('#dfile').onchange = function () { $('#dtitle').value = ''; upd(); };
+        upd();
+      }).catch(function (e) { showError('dfiles', e); });
+    }
+    $('#dcat').onchange = load; load();
+    $('#dgo').onclick = function () {
+      var btn = this, f = files.filter(function (x) { return x.id === val('dfile'); })[0];
+      busy(btn, true, 'Publishing…');
+      call('emp.publishDocument', { fileId: f.id, category: val('dcat'), title: val('dtitle'), date: isoToDmy(val('ddate')), reference: val('dref'),
+        seenModified: f.modified, confirmSaved: val('dsaved') }).then(function (r) {
+        $('#dres').innerHTML = '<div class="notice ok"><strong>Published "' + esc(r.title) + '" (version ' + esc(r.version) + ') at ' + esc(r.publishedAt) + '.</strong></div>';
+        busy(btn, false);
+      }).catch(function (e) { busy(btn, false); showError('dres', e); });
+    };
+  }
+
+  // ================================================================ admin
+  function viewDash() {
+    app.innerHTML = '<div class="muted">Loading…</div>';
+    call('admin.dashboard', {}).then(function (d) {
+      var accessNote = d.policeAccess === 'off' ? '<div class="notice warn"><strong>Police access is OFF.</strong>It stays off until an authorised police department official approves access (Police access page).</div>'
+        : d.policeAccess === 'open' ? '<div class="notice bad"><strong>Police access is OPEN to anyone with the link.</strong>Internal IP addresses and server names in the reports are visible to anyone who has the link.</div>'
+        : '<div class="notice info"><strong>Police access: ' + esc(d.policeAccess === 'password' ? 'shared password' : 'individual logins') + '.</strong></div>';
+      app.innerHTML = '<h1>Dashboard</h1><p class="sub">' + esc(d.today.date) + '</p>' + accessNote +
+        '<div class="tiles">' +
+        tile(d.activeEmployees + ' / ' + d.totalEmployees, 'Active / total employees') +
+        tile(d.today.published + ' / ' + d.today.expected, 'Daily reports published today') +
+        tile(d.today.missing.length, 'Missing today') +
+        tile(d.week.published + ' / ' + d.week.total, 'Weekly reports (' + d.week.monday + ')') +
+        tile(d.storageMb + ' MB', 'Team Drive storage used (of 15 GB)') +
+        tile(d.backup.lastRun || 'never', 'Last backup' + (d.backup.status ? ' – ' + d.backup.status.slice(0, 40) : '')) + '</div>' +
+        (d.today.missing.length ? '<div class="notice bad"><strong>Missing today</strong>' + esc(d.today.missing.join(', ')) + '</div>' : '') +
+        (d.today.pending.length ? '<div class="notice info"><strong>Not yet published today</strong>' + esc(d.today.pending.join(', ')) + '</div>' : '') +
+        (d.week.missing.length ? '<div class="notice warn"><strong>Weekly reports missing</strong>' + esc(d.week.missing.join(', ')) + '</div>' : '') +
+        '<div class="card"><h2>Recent publications</h2>' + (d.recent.length ? '<div class="table-wrap"><table><thead><tr><th>When</th><th>Employee</th><th>Category</th><th>Date</th><th>Version</th><th>Status</th></tr></thead><tbody>' +
+        d.recent.map(function (r) { return '<tr><td class="nowrap small">' + esc(r.at) + '</td><td>' + esc(r.code + ' ' + r.name) + '</td><td>' + esc(r.category) + '</td><td>' + esc(r.date || r.title) + '</td><td>v' + esc(r.version) + '</td><td>' + chip(r.status, r.status) + '</td></tr>'; }).join('') +
+        '</tbody></table></div>' : '<p class="muted">Nothing published yet.</p>') + '</div>' +
+        '<div class="card"><h2>Maintenance and backups</h2><p>Nightly check: ' + esc(d.maintenance.lastRun || 'not run yet') + ' – ' + esc(d.maintenance.status || '') + '</p>' +
+        '<p>Backup retention: ' + esc(d.backup.retentionDays === '0' ? 'keep everything' : d.backup.retentionDays + ' days') + (d.backup.sizeMb ? ' · backup size ' + esc(d.backup.sizeMb) + ' MB' : '') + '</p>' +
+        '<button class="btn" id="runm">Run the check now</button> <span id="runmres" class="small"></span></div>';
+      $('#runm').onclick = function () {
+        var b = this; busy(b, true, 'Checking…');
+        call('admin.runMaintenance', {}).then(function (s) { busy(b, false); $('#runmres').textContent = s; })
+          .catch(function (e) { busy(b, false); toast(e.message); });
+      };
+    }).catch(function (e) { showError(app, e); });
+  }
+  function tile(num, lbl) { return '<div class="tile"><div class="num">' + esc(num) + '</div><div class="lbl">' + esc(lbl) + '</div></div>'; }
+
+  function secretBox(title, username, pw) {
+    return '<div class="notice ok"><strong>' + esc(title) + '</strong>Username: <span class="secret">' + esc(username) + '</span> Temporary password: <span class="secret">' + esc(pw) + '</span>' +
+      '<div class="small">Shown only once. Give it to the person directly; they must choose their own password at first sign-in.</div></div>';
+  }
+
+  function viewEmployees() {
+    app.innerHTML = '<h1>Employees</h1><div id="emsg"></div><div class="card"><h2>Add employee</h2><div class="grid2">' +
+      '<div class="field"><label for="en">Full name</label><input type="text" id="en"></div>' +
+      '<div class="field"><label for="eu">ReportHub username</label><input type="text" id="eu" placeholder="e.g. ravi"></div>' +
+      '<div class="field"><label for="ed">Designation</label><input type="text" id="ed"></div>' +
+      '<div class="field"><label for="ec">Employee code (optional)</label><input type="text" id="ec" placeholder="next free, e.g. EMP-06"></div>' +
+      '<div class="field"><label for="er">Role</label><select id="er"><option value="employee">Employee</option><option value="super_admin">Super Admin (also an employee)</option></select></div>' +
+      '<div class="field"><label for="ej">Joined on (optional)</label><input type="date" id="ej"></div></div>' +
+      '<div class="row" style="margin-top:12px"><button class="btn primary" id="eadd">Add employee and create folders</button></div></div>' +
+      '<div class="card"><h2>Team</h2><div id="elist" class="muted">Loading…</div></div>' +
+      '<div class="card"><h2>Document categories</h2><p class="small muted">Adding a category creates a folder for every employee.</p><div class="row"><input type="text" id="catn" placeholder="e.g. Circulars"><button class="btn" id="catadd">Add category</button></div></div>';
+    $('#eadd').onclick = function () {
+      var b = this; busy(b, true, 'Creating folders…');
+      call('admin.addEmployee', { name: val('en'), username: val('eu'), designation: val('ed'), code: val('ec'), role: val('er'), joinedOn: isoToDmy(val('ej')) })
+        .then(function (r) {
+          busy(b, false);
+          $('#emsg').innerHTML = secretBox('Added ' + r.employee.code + ' ' + r.employee.name + '. Folders created.', r.username, r.tempPassword);
+          ['en', 'eu', 'ed', 'ec', 'ej'].forEach(function (id) { document.getElementById(id).value = ''; });
+          loadEmps();
+        }).catch(function (e) { busy(b, false); showError('emsg', e); });
+    };
+    $('#catadd').onclick = function () {
+      call('admin.addCategory', { label: val('catn') }).then(function () { toast('Category added and folders created.'); $('#catn').value = ''; })
+        .catch(function (e) { showError('emsg', e); });
+    };
+    loadEmps();
+  }
+
+  function loadEmps() {
+    call('admin.employees', {}).then(function (rows) {
+      $('#elist').innerHTML = '<div class="table-wrap"><table><thead><tr><th>Code</th><th>Name</th><th>Designation</th><th>Username</th><th>Date cell</th><th>Status</th><th></th></tr></thead><tbody>' +
+        rows.map(function (e) {
+          return '<tr data-id="' + esc(e.id) + '"><td>' + esc(e.code) + '</td><td><input type="text" class="e-name" value="' + esc(e.name) + '"></td>' +
+            '<td><input type="text" class="e-des" value="' + esc(e.designation) + '"></td><td>' + esc(e.username) + (e.role === 'super_admin' ? ' <span class="chip pending">admin</span>' : '') + '</td>' +
+            '<td><input type="text" class="e-dc" value="' + esc(e.dateCell) + '" placeholder="auto" size="4" title="Cell holding the report date, e.g. D2. Leave empty for automatic."></td>' +
+            '<td>' + chip(e.status, e.status) + (e.leftOn ? '<div class="small muted">left ' + esc(e.leftOn) + '</div>' : '') + '</td>' +
+            '<td class="actions"><button class="btn small" data-act="save">Save</button> <a class="btn small" href="' + esc(e.folderUrl) + '" target="_blank" rel="noopener">Folder</a> ' +
+            (e.status === 'active' ? '<button class="btn small danger" data-act="deact">Deactivate</button>' : '<button class="btn small" data-act="react">Reactivate</button>') + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+      $all('#elist [data-act]').forEach(function (b) {
+        b.onclick = function () {
+          var tr = b.closest('tr'), id = tr.getAttribute('data-id'), act = b.getAttribute('data-act');
+          if (act === 'save') {
+            call('admin.updateEmployee', { id: id, name: $('.e-name', tr).value, designation: $('.e-des', tr).value, dateCell: $('.e-dc', tr).value })
+              .then(function () { toast('Saved.'); loadEmps(); }).catch(function (e) { showError('emsg', e); });
+          } else if (act === 'deact') {
+            if (b.dataset.armed !== '1') { b.dataset.armed = '1'; b.textContent = 'Click again to confirm'; return; }
+            call('admin.deactivateEmployee', { id: id }).then(function (r) {
+              $('#emsg').innerHTML = '<div class="notice warn"><strong>Employee deactivated.</strong>Published reports stay visible. ' + esc(r.reminder) + '</div>'; loadEmps();
+            }).catch(function (e) { showError('emsg', e); });
+          } else if (act === 'react') {
+            call('admin.reactivateEmployee', { id: id }).then(function () { toast('Reactivated.'); loadEmps(); }).catch(function (e) { showError('emsg', e); });
+          }
+        };
+      });
+    }).catch(function (e) { showError('elist', e); });
+  }
+
+  function viewPubs() {
+    app.innerHTML = '<h1>Publications</h1><div class="toolbar"><div class="field"><label for="pc">Category</label><select id="pc"><option value="">All</option>' +
+      '<option value="daily">Daily</option><option value="weekly">Weekly</option><option value="word">Word documents</option><option value="letters_received">Letters – received</option><option value="letters_issued">Letters – issued</option></select></div>' +
+      '<div class="field"><label for="ps">Status</label><select id="ps"><option value="">All</option><option value="live">Live</option><option value="superseded">Superseded</option><option value="withdrawn">Withdrawn</option></select></div>' +
+      '<button class="btn primary" id="pgo2">Show</button></div><div id="pmsg2"></div><div id="plist" class="muted">Loading…</div>';
+    $('#pgo2').onclick = load; load();
+    function load() {
+      call('admin.publications', { category: val('pc'), status: val('ps') }).then(function (rows) {
+        $('#plist').innerHTML = rows.length ? '<div class="table-wrap"><table><thead><tr><th>Published</th><th>Employee</th><th>Category</th><th>Date / title</th><th>Ver.</th><th>Status</th><th></th></tr></thead><tbody>' +
+          rows.map(function (p) {
+            return '<tr data-id="' + esc(p.id) + '"><td class="nowrap small">' + esc(p.publishedAt) + '<div class="muted">' + esc(p.publishedBy) + '</div></td><td>' + esc(p.code + ' ' + p.name) + '</td><td>' + esc(p.category) + '</td>' +
+              '<td>' + esc(p.date) + (p.title ? ' – ' + esc(p.title) : '') + (p.note ? '<div class="small muted">' + esc(p.note) + '</div>' : '') + (p.withdrawReason ? '<div class="small" style="color:var(--bad)">Withdrawn: ' + esc(p.withdrawReason) + '</div>' : '') + '</td>' +
+              '<td>v' + esc(p.version) + '</td><td>' + chip(p.status, p.status) + '</td><td class="actions">' +
+              (p.status !== 'withdrawn' ? '<input type="text" class="wr" placeholder="Reason" size="12"> <button class="btn small danger" data-wd="1">Withdraw</button>' : '') + '</td></tr>';
+          }).join('') + '</tbody></table></div>' : '<div class="card muted center">No publications.</div>';
+        $all('[data-wd]').forEach(function (b) {
+          b.onclick = function () {
+            var tr = b.closest('tr');
+            call('admin.withdraw', { id: tr.getAttribute('data-id'), reason: $('.wr', tr).value })
+              .then(function () { toast('Withdrawn – hidden from police, file kept.'); load(); }).catch(function (e) { showError('pmsg2', e); });
+          };
+        });
+      }).catch(function (e) { showError('plist', e); });
+    }
+  }
+
+  function viewAccess() {
+    app.innerHTML = '<div class="muted">Loading…</div>';
+    call('admin.settings', {}).then(function (s) {
+      var m = s.police_access;
+      var radio = function (v, label, help) {
+        return '<label class="choice"><input type="radio" name="am" value="' + v + '"' + (m === v ? ' checked' : '') + '><div><strong>' + label + '</strong><div class="small muted">' + help + '</div></div></label>';
+      };
+      app.innerHTML = '<h1>Police access</h1><p class="sub">Permanent link: <code>' + esc(s.webAppUrl) + '</code></p>' +
+        '<div class="notice bad"><strong>Read before switching police access on.</strong>The daily reports contain internal IP addresses, server hostnames and the health status of a police data centre. ' +
+        'In Open mode anyone who has the link can read and download all of this, including people outside the police team if the link is forwarded. ' +
+        'Access stays OFF until an authorised police department official approves it in writing. Record that approval below.</div>' +
+        '<div class="card"><h2>Mode</h2><div class="stack">' +
+        radio('off', 'Off', 'Nothing is shown or downloadable. Staff areas keep working.') +
+        radio('open', 'Open link', 'Anyone with the link can view and download published documents. No record of who downloaded.') +
+        radio('password', 'Shared password', 'One password given to the police team.') +
+        radio('logins', 'Individual police logins', 'Each officer has a Police Viewer account (create them on the Users page). Best record of who downloaded what.') +
+        '</div><div id="pwbox" style="margin-top:12px"></div></div>' +
+        '<div class="card"><h2>Approval by authorised police department official</h2>' +
+        (s.approval_reference ? '<div class="notice info">Recorded: ' + esc(s.approval_name + ', ' + s.approval_designation + ' – ref. ' + s.approval_reference + ' dated ' + s.approval_date) + '</div><p class="small muted">Fill the fields only to record a new approval.</p>' : '<p class="small muted">Required before any mode other than Off can be selected.</p>') +
+        '<div class="grid2"><div class="field"><label for="an">Official\'s name</label><input type="text" id="an"></div><div class="field"><label for="ad">Designation</label><input type="text" id="ad"></div>' +
+        '<div class="field"><label for="ar">Approval reference</label><input type="text" id="ar"></div><div class="field"><label for="adt">Approval date</label><input type="date" id="adt"></div></div></div>' +
+        '<div class="row"><button class="btn primary" id="asave">Save police access</button></div><div id="amsg" style="margin-top:12px"></div>';
+      function pw() {
+        var v = ($('input[name=am]:checked') || {}).value;
+        $('#pwbox').innerHTML = v === 'password' ? '<div class="field" style="max-width:320px"><label for="spw">Shared police password (leave empty to keep the current one)</label><input type="password" id="spw" autocomplete="new-password"></div>' : '';
+      }
+      $all('input[name=am]').forEach(function (r) { r.onchange = pw; }); pw();
+      $('#asave').onclick = function () {
+        var b = this, mode = ($('input[name=am]:checked') || {}).value;
+        var approval = val('an') ? { name: val('an'), designation: val('ad'), reference: val('ar'), date: isoToDmy(val('adt')) } : null;
+        busy(b, true, 'Saving…');
+        call('admin.setPoliceAccess', { mode: mode, approval: approval, sharedPassword: val('spw') || '' }).then(function (r) {
+          busy(b, false); $('#amsg').innerHTML = '<div class="notice ok">Police access is now: <strong>' + esc(r) + '</strong></div>';
+        }).catch(function (e) { busy(b, false); showError('amsg', e); });
+      };
+    }).catch(function (e) { showError(app, e); });
+  }
+
+  function viewSettings() {
+    app.innerHTML = '<div class="muted">Loading…</div>';
+    Promise.all([call('admin.settings', {}), call('admin.holidays', {}), call('admin.employees', {})]).then(function (res) {
+      var s = res[0], hol = res[1], emps = res[2];
+      var f = function (id, label, value, type, extra) { return '<div class="field"><label for="' + id + '">' + label + '</label><input type="' + (type || 'text') + '" id="' + id + '" value="' + esc(value) + '"' + (extra || '') + '></div>'; };
+      app.innerHTML = '<h1>Settings & calendar</h1><div id="smsg"></div><div class="card"><h2>Settings</h2><div class="grid2">' +
+        f('s_title', 'Portal title', s.portal_title) + f('s_email', 'Admin Gmail (alerts, password reset)', s.admin_email, 'email') +
+        f('s_cut', 'Daily cut-off (Missing after this time)', s.daily_cutoff, 'time') +
+        f('s_days', 'Working days (0=Sun … 6=Sat)', s.working_days) +
+        f('s_due', 'Weekly report due (days after Monday, at cut-off)', s.weekly_due_days_after_monday, 'number', ' min="1" max="14"') +
+        f('s_sess', 'Staff session length (hours)', s.session_hours, 'number', ' min="1" max="24"') +
+        f('s_idle', 'Sign out after idle (minutes)', s.idle_minutes, 'number', ' min="5" max="240"') +
+        '<div class="field"><label for="s_ret">Keep daily backups for</label><select id="s_ret">' + [['30', '30 days'], ['90', '90 days'], ['180', '180 days'], ['365', '1 year'], ['0', 'Keep everything']].map(function (o) {
+          return '<option value="' + o[0] + '"' + (s.backup_retention_days === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+        }).join('') + '</select><div class="small muted">About 1.2 GB per year of backups for 5 employees. Shortening deletes older backups at the next nightly run.</div></div>' +
+        '</div><div class="row" style="margin-top:12px"><button class="btn primary" id="ssave">Save settings</button></div></div>' +
+        '<div class="card"><h2>Calendar</h2><div class="toolbar"><div class="field"><label for="h_type">Type</label><select id="h_type"><option value="holiday">Holiday (everyone)</option><option value="leave">Leave (one employee)</option><option value="working_sunday">Working Sunday</option></select></div>' +
+        '<div class="field"><label for="h_date">Date</label><input type="date" id="h_date"></div>' +
+        '<div class="field"><label for="h_emp">Employee (for leave)</label><select id="h_emp"><option value="">—</option>' + emps.filter(function (e) { return e.status === 'active'; }).map(function (e) { return '<option value="' + esc(e.id) + '">' + esc(e.code + ' ' + e.name) + '</option>'; }).join('') + '</select></div>' +
+        '<div class="field"><label for="h_label">Note</label><input type="text" id="h_label" placeholder="e.g. Diwali"></div><button class="btn" id="hadd">Add</button></div>' +
+        '<div class="table-wrap"><table><thead><tr><th>Date</th><th>Type</th><th>Employee</th><th>Note</th><th></th></tr></thead><tbody>' +
+        (hol.length ? hol.map(function (h) {
+          var e = emps.filter(function (x) { return x.id === h.employeeId; })[0];
+          return '<tr><td>' + esc(h.date) + '</td><td>' + esc(h.type.replace('_', ' ')) + '</td><td>' + esc(e ? e.code + ' ' + e.name : '') + '</td><td>' + esc(h.label) + '</td><td class="actions"><button class="btn small" data-hdel="' + esc(h.id) + '">Remove</button></td></tr>';
+        }).join('') : '<tr><td colspan="5" class="muted">No entries.</td></tr>') + '</tbody></table></div></div>';
+      $('#ssave').onclick = function () {
+        call('admin.saveSettings', { portal_title: val('s_title'), admin_email: val('s_email'), daily_cutoff: val('s_cut'), working_days: val('s_days'),
+          weekly_due_days_after_monday: val('s_due'), session_hours: val('s_sess'), idle_minutes: val('s_idle'), backup_retention_days: val('s_ret') })
+          .then(function () { $('#smsg').innerHTML = '<div class="notice ok">Settings saved.</div>'; }).catch(function (e) { showError('smsg', e); });
+      };
+      $('#hadd').onclick = function () {
+        call('admin.addHoliday', { type: val('h_type'), date: isoToDmy(val('h_date')), employeeId: val('h_emp'), label: val('h_label') })
+          .then(viewSettings).catch(function (e) { showError('smsg', e); });
+      };
+      $all('[data-hdel]').forEach(function (b) { b.onclick = function () { call('admin.removeHoliday', { id: b.getAttribute('data-hdel') }).then(viewSettings).catch(function (e) { showError('smsg', e); }); }; });
+    }).catch(function (e) { showError(app, e); });
+  }
+
+  function viewUsers() {
+    app.innerHTML = '<h1>Users</h1><div id="umsg"></div><div class="card"><h2>Add a login not tied to an employee</h2><div class="toolbar">' +
+      '<div class="field"><label for="uu">Username</label><input type="text" id="uu"></div><div class="field"><label for="un">Display name</label><input type="text" id="un"></div>' +
+      '<div class="field"><label for="ur">Role</label><select id="ur"><option value="police">Police Viewer</option><option value="super_admin">Second Super Admin</option></select></div>' +
+      '<button class="btn primary" id="uadd">Create</button></div><p class="small muted">Police Viewer accounts are used only when Police access is set to "Individual police logins".</p></div>' +
+      '<div class="card"><h2>All logins</h2><div id="ulist" class="muted">Loading…</div></div>';
+    $('#uadd').onclick = function () {
+      call('admin.createUser', { username: val('uu'), displayName: val('un'), role: val('ur') }).then(function (r) {
+        $('#umsg').innerHTML = secretBox('Login created.', r.username, r.tempPassword); load();
+      }).catch(function (e) { showError('umsg', e); });
+    };
+    function load() {
+      call('admin.users', {}).then(function (rows) {
+        $('#ulist').innerHTML = '<div class="table-wrap"><table><thead><tr><th>Username</th><th>Name</th><th>Role</th><th>Status</th><th>Last sign-in</th><th></th></tr></thead><tbody>' +
+          rows.map(function (u) {
+            return '<tr data-id="' + esc(u.id) + '"><td>' + esc(u.username) + '</td><td>' + esc(u.displayName) + '</td><td>' + esc(u.role.replace('_', ' ')) + '</td><td>' + chip(u.status, u.status) + (u.locked ? ' <span class="chip missing">locked</span>' : '') + '</td>' +
+              '<td class="small">' + esc(u.lastLogin) + '</td><td class="actions"><button class="btn small" data-u="reset">Reset password</button> ' +
+              (u.employeeId ? '' : (u.status === 'active' ? '<button class="btn small danger" data-u="off">Deactivate</button>' : '<button class="btn small" data-u="on">Activate</button>')) + '</td></tr>';
+          }).join('') + '</tbody></table></div><p class="small muted">Employee logins are deactivated from the Employees page.</p>';
+        $all('[data-u]').forEach(function (b) {
+          b.onclick = function () {
+            var id = b.closest('tr').getAttribute('data-id'), a = b.getAttribute('data-u');
+            var p = a === 'reset' ? call('admin.resetPassword', { userId: id }).then(function (r) { $('#umsg').innerHTML = secretBox('Password reset.', r.username, r.tempPassword); })
+              : call('admin.setUserStatus', { userId: id, active: a === 'on' });
+            p.then(load).catch(function (e) { showError('umsg', e); });
+          };
+        });
+      }).catch(function (e) { showError('ulist', e); });
+    }
+    load();
+  }
+
+  function viewAudit() {
+    app.innerHTML = '<h1>Activity log</h1><div class="toolbar"><div class="field"><label for="af">From</label><input type="date" id="af"></div><div class="field"><label for="at">To</label><input type="date" id="at"></div>' +
+      '<div class="field"><label for="aq">Search</label><input type="text" id="aq" placeholder="user, action, file…"></div><button class="btn primary" id="ago">Show</button><button class="btn" id="acsv">Export CSV</button></div><div id="alist" class="muted">Loading…</div>';
+    var rows = [];
+    function load() {
+      call('admin.audit', { from: isoToDmy(val('af')), to: isoToDmy(val('at')), q: val('aq') }).then(function (r) {
+        rows = r;
+        $('#alist').innerHTML = r.length ? '<div class="table-wrap"><table><thead><tr><th>When</th><th>User</th><th>Action</th><th>Target</th><th>Details</th></tr></thead><tbody>' +
+          r.map(function (a) { return '<tr><td class="nowrap small">' + esc(a.at) + '</td><td>' + esc(a.username) + '<div class="small muted">' + esc(a.role) + '</div></td><td>' + esc(a.action) + '</td><td>' + esc(a.target) + '</td><td class="small">' + esc(a.details) + '</td></tr>'; }).join('') +
+          '</tbody></table></div><p class="small muted">' + r.length + ' entries' + (r.length >= 2000 ? ' (first 2000)' : '') + '</p>' : '<div class="card muted center">No entries.</div>';
+      }).catch(function (e) { showError('alist', e); });
+    }
+    $('#ago').onclick = load;
+    $('#acsv').onclick = function () {
+      var q = function (s) { return '"' + String(s || '').replace(/"/g, '""') + '"'; };
+      var csv = ['When,User,Role,Action,Target,Details'].concat(rows.map(function (a) { return [a.at, a.username, a.role, a.action, a.target, a.details].map(q).join(','); })).join('\r\n');
+      saveBytes('ReportHub_activity_log.csv', 'text/csv', utf8('﻿' + csv));
+    };
+    load();
+  }
+
+  start();
+})();
+</script>
