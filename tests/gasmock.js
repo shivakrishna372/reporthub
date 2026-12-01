@@ -28,7 +28,7 @@ function createGas(opts = {}) {
   function newNode(kind, name, parent) {
     const id = (kind === 'folder' ? 'fo' : 'fi') + (++state.idc);
     const n = { id, kind, name, parents: parent ? [parent.id] : [], trashed: false, bytes: Buffer.alloc(0), mime: '',
-      updated: state.now, sharing: 'PRIVATE', editors: [] };
+      updated: state.now, created: state.now, sharing: 'PRIVATE', editors: [] };
     items[id] = n; return n;
   }
   function wrap(n) { return n.kind === 'folder' ? folderApi(n) : fileApi(n); }
@@ -45,7 +45,11 @@ function createGas(opts = {}) {
       addEditor: (e) => { n.editors.push(e); return folderApi(n); },
       getEditors: () => n.editors.map(e => ({ getEmail: () => e })), getViewers: () => [],
       getSharingAccess: () => n.sharing, setSharing: (a) => { n.sharing = a; return folderApi(n); },
-      isTrashed: () => n.trashed, getParents: () => iter(n.parents.map(p => folderApi(items[p])))
+      isTrashed: () => n.trashed, getParents: () => iter(n.parents.map(p => folderApi(items[p]))),
+      setTrashed: (t) => { n.trashed = t; return folderApi(n); },
+      searchFiles: (q) => { const m = q.match(/title = "(.*)" and/); const name = m ? m[1].replace(/\\"/g, '"') : '';
+        const out = []; const rec = (fid) => Object.values(items).forEach(x => { if (x.parents.includes(fid) && !x.trashed) { if (x.kind === 'file' && x.name === name) out.push(fileApi(x)); if (x.kind === 'folder') rec(x.id); } });
+        rec(n.id); return iter(out); }
     };
   }
   function fileApi(n) {
@@ -57,7 +61,8 @@ function createGas(opts = {}) {
       moveTo: (dest) => { n.parents = [dest.getId()]; return fileApi(n); },
       getParents: () => iter(n.parents.map(p => folderApi(items[p]))),
       getSharingAccess: () => n.sharing, setSharing: (a) => { n.sharing = a; return fileApi(n); },
-      getUrl: () => 'https://drive.google.com/file/d/' + n.id
+      getUrl: () => 'https://drive.google.com/file/d/' + n.id,
+      getDateCreated: () => new RealDate(n.created || n.updated)
     };
   }
   const root = newNode('folder', 'My Drive', null);
@@ -70,9 +75,11 @@ function createGas(opts = {}) {
       _sh: sh, getName: () => sh.name, setName: (v) => { sh.name = v; return api; }, getMaxRows: () => 1000,
       setFrozenRows: (n) => { sh.frozen = n; }, getLastRow: () => sh.rows.length,
       appendRow: (r) => { sh.rows.push(r.map(String)); return api; },
+      getDataRange: () => ({ getValues: () => sh.rows.map(r => r.slice()) }),
       deleteRow: (i) => { sh.rows.splice(i - 1, 1); return api; },
       getRange: (r, c, nr, nc) => ({
         setNumberFormat: () => ({}),
+        setValue: (v) => { while (sh.rows.length < r) sh.rows.push([]); sh.rows[r - 1][c - 1] = String(v); },
         setFontWeight: () => ({}),
         setValues: (vals) => { vals.forEach((row, i) => { const idx = r - 1 + i; while (sh.rows.length <= idx) sh.rows.push([]); row.forEach((v, j) => { sh.rows[idx][c - 1 + j] = String(v); }); }); return { setFontWeight: () => ({}) }; },
         getValues: () => { const out = []; for (let i = 0; i < nr; i++) { const row = sh.rows[r - 1 + i] || []; const o = []; for (let j = 0; j < nc; j++) o.push(row[c - 1 + j] ?? ''); out.push(o); } return out; }
