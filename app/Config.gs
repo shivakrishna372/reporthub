@@ -31,7 +31,7 @@ var DEFAULT_SETTINGS = {
   police_access: 'off',               // off | open | password | logins
   police_password_hash: '',
   approval_name: '', approval_designation: '', approval_reference: '', approval_date: '',
-  daily_cutoff: '19:00',
+  daily_cutoff: '13:00',
   weekly_due_days_after_monday: '7',  // due on the following Monday at the cut-off time
   working_days: '1,2,3,4,5,6',        // Mon..Sat (0 = Sunday)
   session_hours: '8',

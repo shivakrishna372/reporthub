@@ -1,5 +1,5 @@
 /**
- * ReportHub – server code (built from app/*.gs by build.sh on 2026-12-01).
+ * ReportHub – server code (built from app/*.gs by build.sh on 2026-12-02).
  * Paste this whole file into ReportHub.gs in the TEAM Gmail's Apps Script project.
  */
 
@@ -37,7 +37,7 @@ var DEFAULT_SETTINGS = {
   police_access: 'off',               // off | open | password | logins
   police_password_hash: '',
   approval_name: '', approval_designation: '', approval_reference: '', approval_date: '',
-  daily_cutoff: '19:00',
+  daily_cutoff: '13:00',
   weekly_due_days_after_monday: '7',  // due on the following Monday at the cut-off time
   working_days: '1,2,3,4,5,6',        // Mon..Sat (0 = Sunday)
   session_hours: '8',
@@ -247,7 +247,7 @@ function nowMinutesIst_() {
 }
 
 function hhmmToMinutes_(s) {
-  var p = String(s || '19:00').split(':');
+  var p = String(s || '13:00').split(':');
   return Number(p[0]) * 60 + Number(p[1] || 0);
 }
 
@@ -1394,7 +1394,7 @@ var Publish = (function () {
     });
     return {
       file: { id: fp.id, name: fp.name, size: fp.size, modified: fp.modified, modifiedText: fmtDateTime_(new Date(fp.modified)) },
-      kind: described.kind, sheets: sheets, conflicts: conflictCopies(fileId), today: todayIst_()
+      kind: described.kind, sheets: sheets, conflicts: conflictCopies(fileId), today: todayIst_(), reportDate: Status.context().reportDate
     };
   }
 
@@ -1624,7 +1624,7 @@ var Status = (function () {
 
   function context() {
     var holidays = Db.all('Holidays');
-    return {
+    var c = {
       today: todayIst_(),
       nowMin: nowMinutesIst_(),
       cutoffMin: hhmmToMinutes_(Settings.get('daily_cutoff')),
@@ -1632,6 +1632,27 @@ var Status = (function () {
       dueDays: Number(Settings.get('weekly_due_days_after_monday') || 7),
       holidays: holidays
     };
+    c.reportDate = prevWorkingDay(c, c.today);
+    return c;
+  }
+
+  /** Next / previous working day by the team calendar (skips non-working days and holidays). */
+  function nextWorkingDay(ctx, date) {
+    var d = date;
+    for (var i = 0; i < 31; i++) { d = addDays_(d, 1); if (dayType(ctx, null, d) === 'working') return d; }
+    return addDays_(date, 1);
+  }
+  function prevWorkingDay(ctx, date) {
+    var d = date;
+    for (var i = 0; i < 31; i++) { d = addDays_(d, -1); if (dayType(ctx, null, d) === 'working') return d; }
+    return addDays_(date, -1);
+  }
+
+  /** A daily report for a date is due at the cut-off time on the next working day. */
+  function dailyDue(ctx, date) {
+    var due = nextWorkingDay(ctx, date);
+    var cmp = dateKey_(ctx.today) - dateKey_(due);
+    return { date: due, overdue: cmp > 0 || (cmp === 0 && ctx.nowMin >= ctx.cutoffMin) };
   }
 
   function employedOn(emp, date) {
@@ -1661,7 +1682,7 @@ var Status = (function () {
       else {
         var cmp = dateKey_(date) - dateKey_(ctx.today);
         if (cmp > 0) code = 'future';
-        else if (cmp < 0 || ctx.nowMin >= ctx.cutoffMin) code = 'missing';
+        else if (dailyDue(ctx, date).overdue) code = 'missing';
         else code = changedToday ? 'pending' : 'not_submitted';
       }
     }
@@ -1681,7 +1702,8 @@ var Status = (function () {
     return { code: code, label: LABELS[code] };
   }
 
-  return { context: context, daily: daily, weekly: weekly, employedOn: employedOn, dayType: dayType, LABELS: LABELS };
+  return { context: context, daily: daily, weekly: weekly, employedOn: employedOn, dayType: dayType, LABELS: LABELS,
+           nextWorkingDay: nextWorkingDay, prevWorkingDay: prevWorkingDay, dailyDue: dailyDue };
 })();
 
 var Portal = (function () {
@@ -1715,19 +1737,15 @@ var Portal = (function () {
     return false;
   }
 
-  function startOfTodayMs() {
-    var p = todayIst_().split('-').map(Number);
-    return Date.UTC(p[2], p[1] - 1, p[0]) - 330 * 60000;  // midnight IST
-  }
-
   function msOf(ddmmyyyy) {
     var p = ddmmyyyy.split('-').map(Number);
     return Date.UTC(p[2], p[1] - 1, p[0]) - 330 * 60000;
   }
 
   function init() {
+    var ctx = Status.context();
     return {
-      title: Settings.get('portal_title'), today: todayIst_(), mode: Access.mode(),
+      title: Settings.get('portal_title'), today: ctx.today, reportDate: ctx.reportDate, mode: Access.mode(),
       employees: Employees.list(true).map(function (e) {
         return { id: e.id, code: e.code, name: e.name, designation: e.designation, active: e.status === 'active',
                  hasWorkbook: !!e.publishedWorkbookId, workbookAt: e.publishedWorkbookAt ? fmtDateTime_(new Date(e.publishedWorkbookAt)) : '' };
@@ -1741,14 +1759,15 @@ var Portal = (function () {
   function day(date) {
     date = normDate_(date);
     var ctx = Status.context();
-    var isToday = date === ctx.today;
-    var since = startOfTodayMs();
+    var due = Status.dailyDue(ctx, date);
+    var open = dateKey_(date) <= dateKey_(ctx.today) && !due.overdue;   // still within its deadline
+    var since = msOf(date);
     return {
-      date: date, weekday: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][weekday_(date)],
+      date: date, due: due.date + ' ' + Settings.get('daily_cutoff'), weekday: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][weekday_(date)],
       dayType: Status.dayType(ctx, null, date),
       rows: visibleEmployeesFor(date, date).filter(function (e) { return Status.employedOn(e, date); }).map(function (e) {
         var pub = livePubs(function (p) { return p.employeeId === e.id && p.category === 'daily' && p.reportDate === date; })[0] || null;
-        var changed = isToday && !pub ? changedSince(e.dailyWorkbookId, false, since) : false;
+        var changed = open && !pub ? changedSince(e.dailyWorkbookId, false, since) : false;
         return { employeeId: e.id, code: e.code, name: e.name, active: e.status === 'active',
                  status: Status.daily(ctx, e, date, pub, changed), pub: pubSummary(pub), hasWorkbook: !!e.publishedWorkbookId };
       })
@@ -1855,7 +1874,7 @@ var Admin = (function () {
 
   function dashboard() {
     var ctx = Status.context();
-    var today = Portal.day(ctx.today);
+    var today = Portal.day(ctx.reportDate);
     var wk = Portal.week(ctx.today);
     var emps = Employees.list(true);
     var pubs = Db.all('Publications');
@@ -1873,7 +1892,7 @@ var Admin = (function () {
     return {
       totalEmployees: emps.length,
       activeEmployees: emps.filter(function (e) { return e.status === 'active'; }).length,
-      today: { date: today.date, dayType: today.dayType, published: count(today.rows, 'published'),
+      today: { date: today.date, due: today.due, dayType: today.dayType, published: count(today.rows, 'published'),
                expected: today.rows.filter(function (r) { return ['published', 'pending', 'not_submitted', 'missing'].indexOf(r.status.code) >= 0; }).length,
                missing: today.rows.filter(function (r) { return r.status.code === 'missing'; }).map(function (r) { return r.code + ' ' + r.name; }),
                pending: today.rows.filter(function (r) { return r.status.code === 'pending' || r.status.code === 'not_submitted'; }).map(function (r) { return r.code + ' ' + r.name; }) },
@@ -1968,7 +1987,7 @@ var Admin = (function () {
       EDITABLE.forEach(function (k) {
         if (data[k] === undefined) return;
         var v = String(data[k]).trim();
-        if (k === 'daily_cutoff' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) throw userError_('Cut-off time must be HH:MM, e.g. 19:00.');
+        if (k === 'daily_cutoff' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) throw userError_('Cut-off time must be HH:MM, e.g. 13:00.');
         if (k === 'backup_retention_days' && ['30', '90', '180', '365', '0'].indexOf(v) < 0) throw userError_('Retention must be 30, 90, 180, 365 days, or 0 for keep everything.');
         if ((k === 'session_hours' || k === 'idle_minutes' || k === 'weekly_due_days_after_monday') && !(Number(v) > 0)) throw userError_(k + ' must be a positive number.');
         if (k === 'working_days' && !/^[0-6](,[0-6])*$/.test(v)) throw userError_('Working days must look like 1,2,3,4,5,6.');
@@ -2057,7 +2076,7 @@ function employeeDashboard_(user) {
   for (var d = first; d.split('-')[1] === p[1]; d = addDays_(d, 1)) {
     if (dateKey_(d) > dateKey_(ctx.today)) break;
     var pub = pubs.filter(function (x) { return x.category === 'daily' && x.status === 'live' && x.reportDate === d; })[0] || null;
-    var st = Status.daily(ctx, emp, d, pub, d === ctx.today ? null : false);
+    var st = Status.daily(ctx, emp, d, pub, null);
     days.push({ date: d, status: st, version: pub ? pub.version : '' });
   }
   var wk = Portal.week(ctx.today).rows.filter(function (r) { return r.employeeId === emp.id; })[0];
@@ -2077,7 +2096,7 @@ function employeeDashboard_(user) {
   return {
     employee: { code: emp.code, name: emp.name, designation: emp.designation,
                 folderPath: 'G:\\My Drive\\ReportHub\\TEAM REPORTS\\' + Employees.folderName(emp) },
-    today: ctx.today, cutoff: Settings.get('daily_cutoff'), days: days, week: wk || null, publications: mine, workbook: workbook,
+    today: ctx.today, reportDate: ctx.reportDate, reportDue: Status.dailyDue(ctx, ctx.reportDate).date, cutoff: Settings.get('daily_cutoff'), days: days, week: wk || null, publications: mine, workbook: workbook,
     categories: categoryList_().map(function (c) { return { key: c.key, label: c.label }; })
   };
 }

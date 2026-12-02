@@ -244,7 +244,7 @@
       return '<button role="tab" data-tab="' + t[0] + '" class="' + (t[0] === tab ? 'active' : '') + '">' + t[1] + '</button>';
     }).join('') + '</div><div id="tabBody"></div>';
     $all('[data-tab]').forEach(function (b) { b.onclick = function () { renderPortal(b.getAttribute('data-tab')); }; });
-    if (tab === 'daily') portalDaily(state.data.dailyDate || state.portal.today);
+    if (tab === 'daily') portalDaily(state.data.dailyDate || state.portal.reportDate || state.portal.today);
     if (tab === 'weekly') portalWeekly(state.data.weekDate || state.portal.today);
     if (tab === 'docs') portalDocs();
   }
@@ -260,13 +260,13 @@
     var body = $('#tabBody');
     body.innerHTML = '<div class="toolbar"><div class="field"><label for="dd">Report date</label><input type="date" id="dd" value="' + dmyToIso(date) + '"></div>' +
       '<button class="btn" id="dprev">◀ Previous day</button><button class="btn" id="dnext">Next day ▶</button>' +
-      '<button class="btn" id="dtoday">Today</button></div><div id="dgrid"><div class="muted">Loading…</div></div>';
+      '<button class="btn" id="dtoday">Latest report</button></div><div id="dgrid"><div class="muted">Loading…</div></div>';
     $('#dd').onchange = function () { if (this.value) portalDaily(isoToDmy(this.value)); };
     $('#dprev').onclick = function () { portalDaily(addDaysDmy(date, -1)); };
     $('#dnext').onclick = function () { portalDaily(addDaysDmy(date, 1)); };
-    $('#dtoday').onclick = function () { portalDaily(state.portal.today); };
+    $('#dtoday').onclick = function () { portalDaily(state.portal.reportDate || state.portal.today); };
     call('portal.day', { date: date }, 'police').then(function (d) {
-      var head = '<h2>' + esc(d.weekday + ', ' + d.date) + '</h2>';
+      var head = '<h2>' + esc(d.weekday + ', ' + d.date) + '</h2>' + (d.dayType === 'working' ? '<p class="small muted">Reports for this date are due by ' + esc(d.due) + '</p>' : '');
       if (d.dayType === 'holiday') head += '<div class="notice info">Holiday – reports are not expected.</div>';
       if (d.dayType === 'not_required') head += '<div class="notice info">Not a working day – reports are optional.</div>';
       var rows = d.rows.map(function (r) {
@@ -508,11 +508,11 @@
     app.innerHTML = '<div class="muted">Loading…</div>';
     call('emp.dashboard', {}).then(function (d) {
       state.data.my = d;
-      var todayRow = d.days[d.days.length - 1];
+      var todayRow = d.days.filter(function (x) { return x.date === d.reportDate; })[0];
       app.innerHTML = '<h1>' + esc(d.employee.code + ' ' + d.employee.name) + '</h1><p class="sub">' + esc(d.employee.designation) +
         ' · Your folder: <code>' + esc(d.employee.folderPath) + '</code></p>' +
-        '<div class="tiles"><div class="tile"><div class="lbl">Today (' + esc(d.today) + ')</div><div>' + (todayRow ? chip(todayRow.status.code, todayRow.status.label) : '—') +
-        '</div><div class="small muted">Cut-off ' + esc(d.cutoff) + '</div></div>' +
+        '<div class="tiles"><div class="tile"><div class="lbl">Daily report for ' + esc(d.reportDate) + '</div><div>' + (todayRow ? chip(todayRow.status.code, todayRow.status.label) : '—') +
+        '</div><div class="small muted">Due by ' + esc(d.cutoff) + ' on ' + esc(d.reportDue) + '</div></div>' +
         '<div class="tile"><div class="lbl">This week</div><div>' + (d.week ? chip(d.week.status.code, d.week.status.label) : '—') + '</div></div>' +
         '<div class="tile"><div class="lbl">Daily workbook in Drive</div><div class="small">' + (d.workbook ? esc(d.workbook.name) + '<br>saved ' + esc(d.workbook.savedAt) : 'Not registered yet – it is set on your first publish.') + '</div></div></div>' +
         '<div class="card"><h2>Publish</h2><div class="row"><button class="btn primary" data-go="pubDaily">Daily report</button>' +
@@ -548,7 +548,7 @@
     }).catch(function (e) { showError('pfiles', e); });
     $('#pcheck').onclick = function () {
       var btn = this; busy(btn, true, 'Checking…');
-      call('emp.inspect', { fileId: val('pfile') }).then(function (d) { busy(btn, false); renderDailyChoice(d, d.today); })
+      call('emp.inspect', { fileId: val('pfile') }).then(function (d) { busy(btn, false); renderDailyChoice(d, d.reportDate || d.today); })
         .catch(function (e) { busy(btn, false); showError('pbody', e); });
     };
   }
@@ -691,16 +691,16 @@
       var accessNote = d.policeAccess === 'off' ? '<div class="notice warn"><strong>Police access is OFF.</strong>It stays off until an authorised police department official approves access (Police access page).</div>'
         : d.policeAccess === 'open' ? '<div class="notice bad"><strong>Police access is OPEN to anyone with the link.</strong>Internal IP addresses and server names in the reports are visible to anyone who has the link.</div>'
         : '<div class="notice info"><strong>Police access: ' + esc(d.policeAccess === 'password' ? 'shared password' : 'individual logins') + '.</strong></div>';
-      app.innerHTML = '<h1>Dashboard</h1><p class="sub">' + esc(d.today.date) + '</p>' + accessNote +
+      app.innerHTML = '<h1>Dashboard</h1><p class="sub">Daily reports for ' + esc(d.today.date) + ' are due by ' + esc(d.today.due) + '</p>' + accessNote +
         '<div class="tiles">' +
         tile(d.activeEmployees + ' / ' + d.totalEmployees, 'Active / total employees') +
-        tile(d.today.published + ' / ' + d.today.expected, 'Daily reports published today') +
-        tile(d.today.missing.length, 'Missing today') +
+        tile(d.today.published + ' / ' + d.today.expected, 'Daily reports for ' + d.today.date + ' (due ' + d.today.due + ')') +
+        tile(d.today.missing.length, 'Missing for ' + d.today.date) +
         tile(d.week.published + ' / ' + d.week.total, 'Weekly reports (' + d.week.monday + ')') +
         tile(d.storageMb + ' MB', 'Team Drive storage used (of 15 GB)') +
         tile(d.backup.lastRun || 'never', 'Last backup' + (d.backup.status ? ' – ' + d.backup.status.slice(0, 40) : '')) + '</div>' +
-        (d.today.missing.length ? '<div class="notice bad"><strong>Missing today</strong>' + esc(d.today.missing.join(', ')) + '</div>' : '') +
-        (d.today.pending.length ? '<div class="notice info"><strong>Not yet published today</strong>' + esc(d.today.pending.join(', ')) + '</div>' : '') +
+        (d.today.missing.length ? '<div class="notice bad"><strong>Missing daily reports for ' + esc(d.today.date) + '</strong>' + esc(d.today.missing.join(', ')) + '</div>' : '') +
+        (d.today.pending.length ? '<div class="notice info"><strong>Not yet published for ' + esc(d.today.date) + ' (due ' + esc(d.today.due) + ')</strong>' + esc(d.today.pending.join(', ')) + '</div>' : '') +
         (d.week.missing.length ? '<div class="notice warn"><strong>Weekly reports missing</strong>' + esc(d.week.missing.join(', ')) + '</div>' : '') +
         '<div class="card"><h2>Recent publications</h2>' + (d.recent.length ? '<div class="table-wrap"><table><thead><tr><th>When</th><th>Employee</th><th>Category</th><th>Date</th><th>Version</th><th>Status</th></tr></thead><tbody>' +
         d.recent.map(function (r) { return '<tr><td class="nowrap small">' + esc(r.at) + '</td><td>' + esc(r.code + ' ' + r.name) + '</td><td>' + esc(r.category) + '</td><td>' + esc(r.date || r.title) + '</td><td>v' + esc(r.version) + '</td><td>' + chip(r.status, r.status) + '</td></tr>'; }).join('') +
@@ -851,7 +851,7 @@
       var f = function (id, label, value, type, extra) { return '<div class="field"><label for="' + id + '">' + label + '</label><input type="' + (type || 'text') + '" id="' + id + '" value="' + esc(value) + '"' + (extra || '') + '></div>'; };
       app.innerHTML = '<h1>Settings & calendar</h1><div id="smsg"></div><div class="card"><h2>Settings</h2><div class="grid2">' +
         f('s_title', 'Portal title', s.portal_title) + f('s_email', 'Admin Gmail (alerts, password reset)', s.admin_email, 'email') +
-        f('s_cut', 'Daily cut-off (Missing after this time)', s.daily_cutoff, 'time') +
+        f('s_cut', 'Deadline time: a daily report is due by this time on the next working day (weekly: Monday)', s.daily_cutoff, 'time') +
         f('s_days', 'Working days (0=Sun … 6=Sat)', s.working_days) +
         f('s_due', 'Weekly report due (days after Monday, at cut-off)', s.weekly_due_days_after_monday, 'number', ' min="1" max="14"') +
         f('s_sess', 'Staff session length (hours)', s.session_hours, 'number', ' min="1" max="24"') +

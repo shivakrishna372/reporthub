@@ -12,7 +12,7 @@ var Status = (function () {
 
   function context() {
     var holidays = Db.all('Holidays');
-    return {
+    var c = {
       today: todayIst_(),
       nowMin: nowMinutesIst_(),
       cutoffMin: hhmmToMinutes_(Settings.get('daily_cutoff')),
@@ -20,6 +20,27 @@ var Status = (function () {
       dueDays: Number(Settings.get('weekly_due_days_after_monday') || 7),
       holidays: holidays
     };
+    c.reportDate = prevWorkingDay(c, c.today);
+    return c;
+  }
+
+  /** Next / previous working day by the team calendar (skips non-working days and holidays). */
+  function nextWorkingDay(ctx, date) {
+    var d = date;
+    for (var i = 0; i < 31; i++) { d = addDays_(d, 1); if (dayType(ctx, null, d) === 'working') return d; }
+    return addDays_(date, 1);
+  }
+  function prevWorkingDay(ctx, date) {
+    var d = date;
+    for (var i = 0; i < 31; i++) { d = addDays_(d, -1); if (dayType(ctx, null, d) === 'working') return d; }
+    return addDays_(date, -1);
+  }
+
+  /** A daily report for a date is due at the cut-off time on the next working day. */
+  function dailyDue(ctx, date) {
+    var due = nextWorkingDay(ctx, date);
+    var cmp = dateKey_(ctx.today) - dateKey_(due);
+    return { date: due, overdue: cmp > 0 || (cmp === 0 && ctx.nowMin >= ctx.cutoffMin) };
   }
 
   function employedOn(emp, date) {
@@ -49,7 +70,7 @@ var Status = (function () {
       else {
         var cmp = dateKey_(date) - dateKey_(ctx.today);
         if (cmp > 0) code = 'future';
-        else if (cmp < 0 || ctx.nowMin >= ctx.cutoffMin) code = 'missing';
+        else if (dailyDue(ctx, date).overdue) code = 'missing';
         else code = changedToday ? 'pending' : 'not_submitted';
       }
     }
@@ -69,7 +90,8 @@ var Status = (function () {
     return { code: code, label: LABELS[code] };
   }
 
-  return { context: context, daily: daily, weekly: weekly, employedOn: employedOn, dayType: dayType, LABELS: LABELS };
+  return { context: context, daily: daily, weekly: weekly, employedOn: employedOn, dayType: dayType, LABELS: LABELS,
+           nextWorkingDay: nextWorkingDay, prevWorkingDay: prevWorkingDay, dailyDue: dailyDue };
 })();
 
 var Portal = (function () {
@@ -103,19 +125,15 @@ var Portal = (function () {
     return false;
   }
 
-  function startOfTodayMs() {
-    var p = todayIst_().split('-').map(Number);
-    return Date.UTC(p[2], p[1] - 1, p[0]) - 330 * 60000;  // midnight IST
-  }
-
   function msOf(ddmmyyyy) {
     var p = ddmmyyyy.split('-').map(Number);
     return Date.UTC(p[2], p[1] - 1, p[0]) - 330 * 60000;
   }
 
   function init() {
+    var ctx = Status.context();
     return {
-      title: Settings.get('portal_title'), today: todayIst_(), mode: Access.mode(),
+      title: Settings.get('portal_title'), today: ctx.today, reportDate: ctx.reportDate, mode: Access.mode(),
       employees: Employees.list(true).map(function (e) {
         return { id: e.id, code: e.code, name: e.name, designation: e.designation, active: e.status === 'active',
                  hasWorkbook: !!e.publishedWorkbookId, workbookAt: e.publishedWorkbookAt ? fmtDateTime_(new Date(e.publishedWorkbookAt)) : '' };
@@ -129,14 +147,15 @@ var Portal = (function () {
   function day(date) {
     date = normDate_(date);
     var ctx = Status.context();
-    var isToday = date === ctx.today;
-    var since = startOfTodayMs();
+    var due = Status.dailyDue(ctx, date);
+    var open = dateKey_(date) <= dateKey_(ctx.today) && !due.overdue;   // still within its deadline
+    var since = msOf(date);
     return {
-      date: date, weekday: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][weekday_(date)],
+      date: date, due: due.date + ' ' + Settings.get('daily_cutoff'), weekday: ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][weekday_(date)],
       dayType: Status.dayType(ctx, null, date),
       rows: visibleEmployeesFor(date, date).filter(function (e) { return Status.employedOn(e, date); }).map(function (e) {
         var pub = livePubs(function (p) { return p.employeeId === e.id && p.category === 'daily' && p.reportDate === date; })[0] || null;
-        var changed = isToday && !pub ? changedSince(e.dailyWorkbookId, false, since) : false;
+        var changed = open && !pub ? changedSince(e.dailyWorkbookId, false, since) : false;
         return { employeeId: e.id, code: e.code, name: e.name, active: e.status === 'active',
                  status: Status.daily(ctx, e, date, pub, changed), pub: pubSummary(pub), hasWorkbook: !!e.publishedWorkbookId };
       })

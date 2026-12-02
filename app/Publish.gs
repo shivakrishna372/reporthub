@@ -106,7 +106,7 @@ var Publish = (function () {
     });
     return {
       file: { id: fp.id, name: fp.name, size: fp.size, modified: fp.modified, modifiedText: fmtDateTime_(new Date(fp.modified)) },
-      kind: described.kind, sheets: sheets, conflicts: conflictCopies(fileId), today: todayIst_()
+      kind: described.kind, sheets: sheets, conflicts: conflictCopies(fileId), today: todayIst_(), reportDate: Status.context().reportDate
     };
   }
 

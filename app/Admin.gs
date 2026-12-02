@@ -6,7 +6,7 @@ var Admin = (function () {
 
   function dashboard() {
     var ctx = Status.context();
-    var today = Portal.day(ctx.today);
+    var today = Portal.day(ctx.reportDate);
     var wk = Portal.week(ctx.today);
     var emps = Employees.list(true);
     var pubs = Db.all('Publications');
@@ -24,7 +24,7 @@ var Admin = (function () {
     return {
       totalEmployees: emps.length,
       activeEmployees: emps.filter(function (e) { return e.status === 'active'; }).length,
-      today: { date: today.date, dayType: today.dayType, published: count(today.rows, 'published'),
+      today: { date: today.date, due: today.due, dayType: today.dayType, published: count(today.rows, 'published'),
                expected: today.rows.filter(function (r) { return ['published', 'pending', 'not_submitted', 'missing'].indexOf(r.status.code) >= 0; }).length,
                missing: today.rows.filter(function (r) { return r.status.code === 'missing'; }).map(function (r) { return r.code + ' ' + r.name; }),
                pending: today.rows.filter(function (r) { return r.status.code === 'pending' || r.status.code === 'not_submitted'; }).map(function (r) { return r.code + ' ' + r.name; }) },
@@ -119,7 +119,7 @@ var Admin = (function () {
       EDITABLE.forEach(function (k) {
         if (data[k] === undefined) return;
         var v = String(data[k]).trim();
-        if (k === 'daily_cutoff' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) throw userError_('Cut-off time must be HH:MM, e.g. 19:00.');
+        if (k === 'daily_cutoff' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) throw userError_('Cut-off time must be HH:MM, e.g. 13:00.');
         if (k === 'backup_retention_days' && ['30', '90', '180', '365', '0'].indexOf(v) < 0) throw userError_('Retention must be 30, 90, 180, 365 days, or 0 for keep everything.');
         if ((k === 'session_hours' || k === 'idle_minutes' || k === 'weekly_due_days_after_monday') && !(Number(v) > 0)) throw userError_(k + ' must be a positive number.');
         if (k === 'working_days' && !/^[0-6](,[0-6])*$/.test(v)) throw userError_('Working days must look like 1,2,3,4,5,6.');
@@ -208,7 +208,7 @@ function employeeDashboard_(user) {
   for (var d = first; d.split('-')[1] === p[1]; d = addDays_(d, 1)) {
     if (dateKey_(d) > dateKey_(ctx.today)) break;
     var pub = pubs.filter(function (x) { return x.category === 'daily' && x.status === 'live' && x.reportDate === d; })[0] || null;
-    var st = Status.daily(ctx, emp, d, pub, d === ctx.today ? null : false);
+    var st = Status.daily(ctx, emp, d, pub, null);
     days.push({ date: d, status: st, version: pub ? pub.version : '' });
   }
   var wk = Portal.week(ctx.today).rows.filter(function (r) { return r.employeeId === emp.id; })[0];
@@ -228,7 +228,7 @@ function employeeDashboard_(user) {
   return {
     employee: { code: emp.code, name: emp.name, designation: emp.designation,
                 folderPath: 'G:\\My Drive\\ReportHub\\TEAM REPORTS\\' + Employees.folderName(emp) },
-    today: ctx.today, cutoff: Settings.get('daily_cutoff'), days: days, week: wk || null, publications: mine, workbook: workbook,
+    today: ctx.today, reportDate: ctx.reportDate, reportDue: Status.dailyDue(ctx, ctx.reportDate).date, cutoff: Settings.get('daily_cutoff'), days: days, week: wk || null, publications: mine, workbook: workbook,
     categories: categoryList_().map(function (c) { return { key: c.key, label: c.label }; })
   };
 }

@@ -164,7 +164,7 @@ function nowMinutesIst_() {
 }
 
 function hhmmToMinutes_(s) {
-  var p = String(s || '19:00').split(':');
+  var p = String(s || '13:00').split(':');
   return Number(p[0]) * 60 + Number(p[1] || 0);
 }
 
