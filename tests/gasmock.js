@@ -70,18 +70,27 @@ function createGas(opts = {}) {
   // ---------------- Sheets
   const sheetsById = {};
   function makeSheet(name) {
-    const sh = { name, rows: [], frozen: 0 };
+    // Like real Sheets: a cell that is not formatted as plain text ('@') turns "13:00" into a time and "7" into a number.
+    const sh = { name, rows: [], frozen: 0, text: {} };
+    const parse = (idx, v) => {
+      v = String(v);
+      if (sh.text[idx]) return v;
+      let m = v.match(/^(\d{1,2}):(\d{2})$/);
+      if (m) return new RealDate(Date.UTC(1899, 11, 30, Number(m[1]), Number(m[2])) - 330 * 60000);
+      if (/^\d+$/.test(v) && v.length < 10 && !/^0\d/.test(v)) return Number(v);
+      return v;
+    };
     const api = {
       _sh: sh, getName: () => sh.name, setName: (v) => { sh.name = v; return api; }, getMaxRows: () => 1000,
       setFrozenRows: (n) => { sh.frozen = n; }, getLastRow: () => sh.rows.length,
-      appendRow: (r) => { sh.rows.push(r.map(String)); return api; },
+      appendRow: (r) => { const idx = sh.rows.length; sh.rows.push(r.map(v => parse(-1, v))); return api; },
       getDataRange: () => ({ getValues: () => sh.rows.map(r => r.slice()) }),
       deleteRow: (i) => { sh.rows.splice(i - 1, 1); return api; },
       getRange: (r, c, nr, nc) => ({
-        setNumberFormat: () => ({}),
-        setValue: (v) => { while (sh.rows.length < r) sh.rows.push([]); sh.rows[r - 1][c - 1] = String(v); },
+        setNumberFormat: (f) => { for (let i = 0; i < (nr || 1); i++) sh.text[r - 1 + i] = f === '@'; return {}; },
+        setValue: (v) => { while (sh.rows.length < r) sh.rows.push([]); sh.rows[r - 1][c - 1] = parse(r - 1, v); },
         setFontWeight: () => ({}),
-        setValues: (vals) => { vals.forEach((row, i) => { const idx = r - 1 + i; while (sh.rows.length <= idx) sh.rows.push([]); row.forEach((v, j) => { sh.rows[idx][c - 1 + j] = String(v); }); }); return { setFontWeight: () => ({}) }; },
+        setValues: (vals) => { vals.forEach((row, i) => { const idx = r - 1 + i; while (sh.rows.length <= idx) sh.rows.push([]); row.forEach((v, j) => { sh.rows[idx][c - 1 + j] = parse(idx, v); }); }); return { setFontWeight: () => ({}) }; },
         getValues: () => { const out = []; for (let i = 0; i < nr; i++) { const row = sh.rows[r - 1 + i] || []; const o = []; for (let j = 0; j < nc; j++) o.push(row[c - 1 + j] ?? ''); out.push(o); } return out; }
       })
     };

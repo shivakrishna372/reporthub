@@ -233,6 +233,17 @@ ok(must(api('auth.requestReset', null, { username: 'shiva' }), 'reset for non-ad
 ok(!api('admin.saveSettings', admin2, { daily_cutoff: '7pm' }).ok, 'bad cut-off rejected');
 ok(!api('admin.saveSettings', admin2, { backup_retention_days: '45' }).ok, 'bad retention rejected');
 must(api('admin.saveSettings', admin2, { backup_retention_days: '180' }), 'retention changed to 180');
+must(api('admin.saveSettings', admin2, { daily_cutoff: '13:00' }), 'deadline saved');
+ctx.Db.resetCache();
+ok(ctx.Settings.get('daily_cutoff') === '13:00', 'deadline reads back as text 13:00', ctx.Settings.get('daily_cutoff'));
+ok(ctx.Settings.get('backup_retention_days') === '180', 'number setting reads back as text');
+{ // a cell Sheets had already turned into a time (as happened on the live sheet) still reads as 13:00
+  const sh = ctx.Db.spreadsheet().getSheetByName('Settings')._sh;
+  const r = sh.rows.findIndex(x => x[0] === 'daily_cutoff');
+  sh.rows[r][1] = new Date(Date.UTC(1899, 11, 30, 13, 0) - 330 * 60000);
+  ctx.Db.resetCache();
+  ok(ctx.Settings.get('daily_cutoff') === '13:00', 'damaged time cell reads back as 13:00', ctx.Settings.get('daily_cutoff'));
+}
 
 section('Police modes');
 must(api('admin.setPoliceAccess', admin2, { mode: 'password', sharedPassword: 'Police2026x' }), 'switch to shared password (approval already recorded)');

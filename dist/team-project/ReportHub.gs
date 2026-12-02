@@ -116,7 +116,7 @@ var Db = (function () {
       var values = sh.getRange(2, 1, last - 1, cols.length).getValues();
       values.forEach(function (v, i) {
         var o = { _row: i + 2 };
-        cols.forEach(function (c, j) { o[c] = v[j] === null || v[j] === undefined ? '' : String(v[j]); });
+        cols.forEach(function (c, j) { o[c] = cellText_(v[j]); });
         rows.push(o);
       });
     }
@@ -131,8 +131,16 @@ var Db = (function () {
     });
   }
 
+  /** Writes one row as plain text. The cells are set to text format first, so Sheets never turns "13:00" into a time. */
+  function writeRow(sh, rowNum, values) {
+    var range = sh.getRange(rowNum, 1, 1, values.length);
+    range.setNumberFormat('@');
+    range.setValues([values]);
+  }
+
   function insert(name, obj) {
-    sheet(name).appendRow(toRow(name, obj));
+    var sh = sheet(name);
+    writeRow(sh, sh.getLastRow() + 1, toRow(name, obj));
     delete cache[name];
     return obj;
   }
@@ -143,7 +151,7 @@ var Db = (function () {
     if (!row) throw new Error(name + ': no row with ' + keyCol + ' = ' + keyVal);
     var merged = {};
     header(name).forEach(function (c) { merged[c] = patch.hasOwnProperty(c) ? patch[c] : row[c]; });
-    sheet(name).getRange(row._row, 1, 1, header(name).length).setValues([toRow(name, merged)]);
+    writeRow(sheet(name), row._row, toRow(name, merged));
     delete cache[name];
     return merged;
   }
@@ -193,6 +201,18 @@ var Settings = {
 };
 
 // ------------------------------------------------------------------ helpers
+
+/** A cell value as text. A cell Sheets already turned into a time or a date is turned back into the text that was written. */
+function cellText_(v) {
+  if (v === null || v === undefined) return '';
+  if (Object.prototype.toString.call(v) === '[object Date]') {
+    if (isNaN(v.getTime())) return '';
+    var hm = Utilities.formatDate(v, APP.TZ, 'HH:mm');
+    if (v.getTime() < Date.UTC(1900, 0, 1)) return hm;                       // time only, e.g. 13:00
+    return hm === '00:00' ? fmtDate_(v) : v.toISOString();
+  }
+  return String(v);
+}
 
 function userError_(msg) { var e = new Error(msg); e.userFacing = true; return e; }
 
